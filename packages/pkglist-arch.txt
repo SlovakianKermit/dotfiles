@@ -69,6 +69,7 @@ git
 git-filter-repo
 glances
 glmark2
+gnome-calculator
 gopls
 gptfdisk
 grub

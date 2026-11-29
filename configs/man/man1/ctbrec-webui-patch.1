@@ -1,13 +1,15 @@
-.TH CTBREC-WEBUI-PATCH 1 "2026-11-09" "ctbrec-webui-patch" "User Commands"
+.TH CTBREC-WEBUI-PATCH 1 "2026-11-29" "ctbrec-webui-patch" "User Commands"
 .SH NAME
-ctbrec-webui-patch \- add a fetch-portrait button to the ctbrec web interface
+ctbrec-webui-patch \- fix and extend the ctbrec web interface
 .SH SYNOPSIS
 .B ctbrec-webui-patch
 [\fBapply\fP|\fBrevert\fP|\fBstatus\fP]
 [\fIOPTIONS\fP]
 .SH DESCRIPTION
 .B ctbrec-webui-patch
-installs a small override of the ctbrec web interface that adds a
+installs a small override of the ctbrec web interface. It does two things.
+.P
+First, it adds a
 .B "Fetch from stream"
 button to the portrait popup. The button asks the running server to download
 the model's current preview, save it as the portrait, and show it in the
@@ -23,6 +25,37 @@ for that patch).
 This is the same operation as clicking the portrait box in
 the Edit Model dialog, but reachable from the portrait viewer itself.
 .P
+Second, it fixes the polling regression introduced in ctbrec 26.10.25. The web
+interface has no push channel: it polls
+.B POST /rec
+with
+.B {"action": "listAll"}
+every three seconds, and each response carried roughly a megabyte. 26.10.25
+added three expensive things to that cycle:
+.IP \(bu 2
+.B syncModels()
+called
+.BR applyTableLayouts() ,
+which walks every row of both tables and re-appends every cell (over 700 rows
+by the time the recordings list is large).
+.IP \(bu 2
+.B updateAll()
+called
+.BR updateModelCategoryDisplay() ,
+a second request that re-rendered every model row.
+.IP \(bu 2
+The recordings table also renders a hidden mobile card for every recording.
+.P
+Together those turned every poll into a full DOM rebuild, which made the tab
+appear to unload and made a refresh after the tab had been idle take seconds to
+minutes on slower or loaded machines. The patch throttles the column-layout
+pass to actual row or layout changes, refreshes categories at most once a
+minute, and keeps a single self-scheduling poll timer that backs off to fifteen
+seconds while
+.B document.hidden
+is true and resyncs immediately on
+.BR visibilitychange .
+.P
 ctbrec serves its web interface from resources inside the server jar. The
 service must put
 .I /opt/ctbrec/patch
@@ -36,13 +69,15 @@ or
 .I models.js
 silently overrides the jar copy. The jar itself is never modified.
 .P
-ctbrec 26.10.25 reads the static resources at startup, so the service is
+ctbrec 26.10.25 normally loads the static resources at startup, so the service is
 restarted after deploying (a normal browser reload then picks it up). If
 recordings are active the script refuses to restart unless
 .B \-\-force\-restart
 is given; use
 .B \-\-no\-restart
-to deploy now and load the overrides at the next restart.
+to deploy now and load the overrides at the next restart. In practice the
+static servlet may resolve the override from disk immediately, in which case a
+plain browser reload is enough; the restart remains the reliable path.
 .P
 The script extracts the pristine files from the installed jar, checks that the
 patch anchors are present and unique, applies the changes, verifies the
@@ -106,6 +141,7 @@ serving the stock resources until its next restart.
 .B \-\-force\-restart
 Restart ctbrec even when recordings are active.
 .SH WHAT CHANGES
+.SS Portrait button
 .IP \(bu 2
 .I index.html
 gains a footer in the portrait popup containing the button, and the
@@ -118,6 +154,28 @@ gains a global holding the popup's model URL and a
 function which calls
 .B ../image/portrait/fetch/<url>
 and refreshes the image, with a spinner and a notification.
+.SS Polling fixes
+.IP \(bu 2
+.I models.js
+only calls
+.B applyTableLayouts()
+when the row counts or the saved column layout changed, instead of after every
+three-second poll.
+.IP \(bu 2
+The
+.B updateModelCategoryDisplay()
+call in
+.B updateAll()
+is limited to once every sixty seconds.
+.IP \(bu 2
+.B updateAll()
+keeps a single timer in
+.BR window.__ctbrecUpdateTimer ,
+polls every fifteen seconds while the tab is hidden, and a
+.B visibilitychange
+handler performs an immediate
+.B updateAll()
+when the tab becomes visible.
 .IP \(bu 2
 Every inserted line carries a
 .B ctbrec-webui-patch

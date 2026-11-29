@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ctbrec-webui-patch - add a "Fetch from stream" button to the ctbrec WebUI.
+"""ctbrec-webui-patch - fix and extend the ctbrec WebUI.
 
 The ctbrec server serves its web interface from resources inside the server
 jar.  Its service puts /opt/ctbrec/patch first on the classpath, so a file at
@@ -8,9 +8,16 @@ the jar.  ctbrec 26.10.25 reads these resources at startup, so the service is
 restarted afterwards (refused while recordings are active unless forced).
 
 This script extracts the pristine index.html and models.js from the installed
-jar, applies a small, anchored patch (a button in the portrait popup which
-saves a fresh portrait), deploys the overrides to the server and verifies the
-marker is present.  Re-run it after a ctbrec upgrade; the patch is idempotent.
+jar, applies anchored patches, deploys the overrides to the server and verifies
+the marker is present.  Re-run it after a ctbrec upgrade; the patch is
+idempotent.
+
+Patches applied:
+  * portrait popup: a "Fetch from stream" button which saves a fresh portrait.
+  * 26.10.25 polling regression: the 3s poll re-applied the column layout to
+    every row (re-appending every cell of ~700 rows), re-fetched/re-rendered
+    model categories every poll, and kept hammering the server while the tab
+    was hidden.  These are throttled so an idle/backgrounded tab stays usable.
 """
 
 from __future__ import annotations
@@ -52,7 +59,7 @@ INDEX_PATCHED = """            <p class="text-muted mt-2">No portrait available<
 # The script tag carries a build-version cache buster upstream (e.g.
 # models.js?v=26.10.25), so match any query string rather than one exact tag.
 SCRIPT_TAG_RE = re.compile(r'<script src="models\.js(?:\?[^"]*)?"></script>')
-SCRIPT_TAG_PATCHED = '<script src="models.js?v=portrait-fetch4"></script>'
+SCRIPT_TAG_PATCHED = '<script src="models.js?v=portrait-fetch5"></script>'
 
 MODELS_ANCHOR = "function showPortraitPopup(model) {"
 MODELS_PATCHED = """// ctbrec-webui-patch: model currently shown in the portrait popup
@@ -113,6 +120,56 @@ function fetchPortraitForPopup() {
         btn.innerHTML = original;
     });
 }
+"""
+
+
+# --- 26.10.25 polling regression fixes -------------------------------------
+# syncModels() runs on every 3s poll and used to re-apply the column layout,
+# which re-appends every cell of every row (127 model + 589 recording rows).
+LAYOUT_ANCHOR = (
+    "  if (typeof applyTableLayouts === 'function') requestAnimationFrame(applyTableLayouts);"
+)
+LAYOUT_PATCHED = """  // ctbrec-webui-patch: applyTableLayouts() re-appends every cell of every
+  // row (>700 rows).  Only re-run it when the rendered rows or layout changed.
+  if (typeof applyTableLayouts === 'function') {
+    const layouts = (typeof tableLayouts !== 'undefined') ? tableLayouts : null;
+    const layoutSig = JSON.stringify(layouts) + '|' +
+      document.querySelectorAll('#models-table tr').length + '|' +
+      document.querySelectorAll('#recordings-table tr').length;
+    if (layoutSig !== window.__ctbrecLayoutSig) {
+      window.__ctbrecLayoutSig = layoutSig;
+      requestAnimationFrame(applyTableLayouts);
+    }
+  }"""
+
+CATEGORY_FN_ANCHOR = "function updateModelCategoryDisplay() {"
+CATEGORY_FN_PATCHED = (
+    "let ctbrecLastCategoryRefresh = 0; // ctbrec-webui-patch\n\n"
+    + CATEGORY_FN_ANCHOR
+)
+
+# The call at the end of updateAll() refetches categories and calls
+# observableModelsArray.valueHasMutated() on every poll.  Once a minute is enough.
+CATEGORY_CALL_ANCHOR = "        updateModelCategoryDisplay();"
+CATEGORY_CALL_PATCHED = """        // ctbrec-webui-patch: at most once a minute instead of every 3s poll
+        if (Date.now() - ctbrecLastCategoryRefresh > 60000) {
+          ctbrecLastCategoryRefresh = Date.now();
+          updateModelCategoryDisplay();
+        }"""
+
+POLL_ANCHOR = "  setTimeout(updateAll, 3000);"
+POLL_PATCHED = """  // ctbrec-webui-patch: one self-scheduling timer; slow down while hidden so a
+  // backgrounded tab does not queue work, and resync on visibilitychange below.
+  clearTimeout(window.__ctbrecUpdateTimer);
+  window.__ctbrecUpdateTimer = setTimeout(updateAll, document.hidden ? 15000 : 3000);"""
+
+VISIBILITY_APPEND = """
+// ctbrec-webui-patch: refresh immediately when the tab becomes visible again
+document.addEventListener('visibilitychange', function () {
+    if (document.hidden) return;
+    clearTimeout(window.__ctbrecUpdateTimer);
+    updateAll();
+});
 """
 
 
@@ -177,10 +234,22 @@ def patch_models(source: str, dry_run: bool) -> str:
         fail("models.js function anchor not unique; the upstream layout changed")
     if source.count(MODELS_URL_ANCHOR) != 1:
         fail("models.js modal anchor not unique; the upstream layout changed")
+    for anchor, what in (
+        (LAYOUT_ANCHOR, "applyTableLayouts poll call"),
+        (CATEGORY_FN_ANCHOR, "updateModelCategoryDisplay function"),
+        (CATEGORY_CALL_ANCHOR, "updateAll category call"),
+        (POLL_ANCHOR, "updateAll poll timer"),
+    ):
+        if source.count(anchor) != 1:
+            fail(f"models.js {what} anchor not unique; the upstream layout changed")
     if dry_run:
         return source
     source = source.replace(MODELS_ANCHOR, MODELS_PATCHED)
     source = source.replace(MODELS_URL_ANCHOR, MODELS_URL_PATCHED)
+    source = source.replace(LAYOUT_ANCHOR, LAYOUT_PATCHED)
+    source = source.replace(CATEGORY_FN_ANCHOR, CATEGORY_FN_PATCHED)
+    source = source.replace(CATEGORY_CALL_ANCHOR, CATEGORY_CALL_PATCHED)
+    source = source.replace(POLL_ANCHOR, POLL_PATCHED)
     # Never let the browser reuse a portrait that has since been refreshed.
     source = source.replace(
         "        method: 'GET',\n        headers: headers",
@@ -197,6 +266,7 @@ def patch_models(source: str, dry_run: bool) -> str:
     if not source.endswith("\n"):
         source += "\n"
     source += MODELS_APPEND
+    source += VISIBILITY_APPEND
     return source
 
 
