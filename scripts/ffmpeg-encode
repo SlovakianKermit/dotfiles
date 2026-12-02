@@ -450,17 +450,19 @@ def _hw_decode_failed(stderr_text: str) -> bool:
     return any(m in stderr_text for m in markers)
 
 def _encoder_context_lost(stderr_text: str) -> bool:
-    # A capture that changes resolution mid-stream kills the VCN encode ring:
-    # the VAAPI encoder is opened at the first frame's size, and the first
-    # frame at the new size makes the chip fault at a fixed address (page
-    # fault from client VCNRD, ring vcn_unified_0 timeout, "The CS has been
-    # cancelled because the context is lost").  It fails at the same frame on
-    # every attempt and takes the whole encoder with it, so retry pinned to a
-    # constant size.
+    # A capture that changes resolution mid-stream breaks the encoder because
+    # it is opened at the first frame's size and cannot be reconfigured.
+    # Drivers report this in two different ways: the VCN ring faults at a
+    # fixed address (page fault from client VCNRD, ring vcn_unified_0 timeout,
+    # "The CS has been cancelled because the context is lost"), or the generic
+    # wrapper simply rejects the resized surface with EINVAL and
+    # "Hardware frames are smaller than the encoder".  Either way it fails at
+    # the same frame on every attempt, so retry pinned to a constant size.
     markers = ("The CS has cancelled",
                "The CS has been cancelled",
                "The CS has been rejected",
-               "context is lost")
+               "context is lost",
+               "Hardware frames are smaller than the encoder")
     return any(m in stderr_text for m in markers)
 
 def _is_deep_pix_fmt(pix_fmt: str) -> bool:
