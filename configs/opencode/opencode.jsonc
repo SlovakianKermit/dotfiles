@@ -83,6 +83,7 @@
   },
   "instructions": [
     "~/.config/opencode/instructions.md",
-    "~/.config/opencode/instructions/shell_strategy.md"
+    "~/.config/opencode/instructions/shell_strategy.md",
+    "~/.config/opencode/instructions/reminders.md"
   ]
 }
