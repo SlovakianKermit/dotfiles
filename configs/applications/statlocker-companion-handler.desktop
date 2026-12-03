@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=statlocker-companion
+Exec="/home/killian/Applications/statlocker-companion_amd64.AppImage" %u
+Terminal=false
+MimeType=x-scheme-handler/statlocker-desktop
+NoDisplay=true

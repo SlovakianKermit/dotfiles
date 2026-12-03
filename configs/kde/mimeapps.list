@@ -85,6 +85,7 @@ video/x-theora=mpv.desktop
 video/x-theora+ogg=mpv.desktop
 x-scheme-handler/mailto=helium.desktop
 x-scheme-handler/pixiv=pixiv-callback.desktop
+x-scheme-handler/statlocker-desktop=statlocker-companion-handler.desktop
 
 [Added Associations]
 x-scheme-handler/http=helium.desktop;userapp-Zen-NLK7P3.desktop;zen.desktop;

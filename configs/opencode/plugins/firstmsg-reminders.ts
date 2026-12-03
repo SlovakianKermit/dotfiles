@@ -1,5 +1,8 @@
 import { Plugin } from "@opencode/plugin"
 
+// Keyword that forces a supermemory lookup. Type "recall <question>" (or "!recall ...").
+const RECALL_KEYWORD = "recall"
+
 const REMINDERS = [
   "REMINDERS:",
   "- When ssh'ing via any alias from ~/.ssh/config (proxmox, laptop, valheim, odysseus-lxc, odysseus-docker), pass `-o RemoteCommand=none -o RequestTTY=no`. Those configs set RemoteCommand (fish / docker exec) which hangs non-interactive ssh.",
@@ -11,11 +14,28 @@ const REMINDERS = [
 
 const seen = new Set<string>()
 
+function recallDirective(text: string): string | undefined {
+  const match = text.match(
+    new RegExp(`^\\s*(?:!|sm:)?${RECALL_KEYWORD}\\b[:\\s]*(.*)$`, "is"),
+  )
+  if (!match) return
+  const query = match[1].trim() || text.trim()
+  return [
+    `MEMORY LOOKUP (keyword "${RECALL_KEYWORD}"):`,
+    `Before answering, call the supermemory tool with mode "search" and query: ${JSON.stringify(query)}`,
+    "Use anything relevant; ignore it if it is unrelated.",
+  ].join("\n")
+}
+
 export default Plugin.define({
   id: "firstmsg-reminders",
   async setup(ctx) {
     await ctx.session.hook("prompt", (event) => {
       const id = (event as { sessionID?: string }).sessionID
+      const directive = recallDirective(event.prompt.text)
+      if (directive) {
+        event.prompt.text = `${event.prompt.text}\n\n${directive}`
+      }
       if (!id || seen.has(id)) return
       seen.add(id)
       event.prompt.text = `${event.prompt.text}\n\n${REMINDERS}`
