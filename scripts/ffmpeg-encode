@@ -19,6 +19,12 @@ short axis with black restores the square layout without touching a single
 real pixel; no resampling is involved.  Padding has to run on system memory,
 so --vr-square forces software decode and the GPU still does the encode.
 
+By default the source resolution is preserved untouched.  --1440p (or
+--max-height HEIGHT) optionally downscales only sources taller than the
+target to that height, keeping the aspect ratio and even dimensions; it never
+upscales and never runs with --vr, which requires the source resolution.
+--preserve-resolution states the default explicitly.
+
 --fix-pts rebuilds the output timeline from element counts (decoded frame
 index for video, decoded sample count for audio) instead of trusting the
 container timestamps.  Long MPEG-TS captures sometimes keep recording long
@@ -513,7 +519,8 @@ def _build_ffmpeg_cmd(job: Job, codec: str, preset: str, quality: int,
                       sw_decode: bool = False, fix_pts: bool = False,
                       fps: float = 30.0,
                       pin_size: Optional[Tuple[int, int]] = None,
-                      pad_to: Optional[Tuple[int, int]] = None) -> List[str]:
+                      pad_to: Optional[Tuple[int, int]] = None,
+                      scale_to: Optional[Tuple[int, int]] = None) -> List[str]:
     # sw_decode: software decode + hwupload for streams the VAAPI decoder
     # can't initialise on (e.g. malformed 4K SPS); the GPU still encodes.
     # fix_pts: rebuild the timeline from frame index / sample count for
@@ -535,6 +542,10 @@ def _build_ffmpeg_cmd(job: Job, codec: str, preset: str, quality: int,
     color_args: List[str] = []
     if fix_pts:
         vf.append(f"setpts=N/{fps:g}/TB")
+    if scale_to:
+        w, h = scale_to
+        vf.append(f"scale={w}:{h}" if sw_decode
+                  else f"scale_vaapi=w={w}:h={h}")
     if pin_size:
         w, h = pin_size
         vf.append(f"scale={w}:{h}" if sw_decode
@@ -693,11 +704,13 @@ def _run_ffmpeg(cmd: List[str], job: Job, state: SharedState) -> Tuple[int, str]
 
 def ffmpeg_worker(job: Job, state: SharedState, codec: str, preset: str,
                   quality: int, delete_original: bool, vr: bool = False,
-                  fix_pts_mode: str = "auto", vr_square: bool = False):
+                  fix_pts_mode: str = "auto", vr_square: bool = False,
+                  max_height: Optional[int] = None):
     device = find_vaapi_device()
     sw_decode = False
     pin_size: Optional[Tuple[int, int]] = None
     pad_to: Optional[Tuple[int, int]] = None
+    scale_to: Optional[Tuple[int, int]] = None
     # ADTS AAC in MPEG-TS captures is routinely damaged: packet loss during
     # recording leaves truncated frames and corrupt ADTS headers.  Copying it
     # into Matroska runs the implicit aac_adtstoasc bitstream filter, which
@@ -710,6 +723,21 @@ def ffmpeg_worker(job: Job, state: SharedState, codec: str, preset: str,
     # not stall startup behind one ffprobe per file.
     job.duration = job.duration or get_duration(job.input_path)
     fps = get_frame_rate(job.input_path) or 30.0
+
+    # --1440p / --max-height: optional downscale for sources taller than the
+    # requested height.  Aspect ratio is kept and dimensions forced even;
+    # smaller sources pass through untouched (never upscaled).  --vr refuses
+    # this combination because VR must keep its source resolution.
+    if max_height and not vr:
+        dims = get_dimensions(job.input_path)
+        if dims:
+            sw, sh = dims
+            if sh > max_height:
+                th = max_height - (max_height % 2)
+                tw = int(round(sw * th / sh))
+                tw -= tw % 2
+                if tw >= 2:
+                    scale_to = (tw, th)
 
     # --vr-square: fisheye players map the 180/190 degree circle onto a square
     # per-eye frame.  A capture whose eye is not square (e.g. 3840x1440 -> 2x
@@ -750,7 +778,7 @@ def ffmpeg_worker(job: Job, state: SharedState, codec: str, preset: str,
         return _run_ffmpeg(
             _build_ffmpeg_cmd(job, codec, preset, quality, device,
                               copy_audio, sw_decode, fix_pts, fps, pin_size,
-                              pad_to),
+                              pad_to, scale_to),
             job, state)
 
     try:
@@ -767,7 +795,8 @@ def ffmpeg_worker(job: Job, state: SharedState, codec: str, preset: str,
         # shows up: the encoder was opened at the first frame's size, and the
         # new size faults the chip at the same frame on every attempt.  Pin
         # the frames to that size and retry once the ring has reset (~2s).
-        if not cancelled() and returncode != 0 and _encoder_context_lost(stderr_text):
+        if (not cancelled() and not scale_to and returncode != 0
+                and _encoder_context_lost(stderr_text)):
             pin_size = get_dimensions(job.input_path)
             if pin_size:
                 time.sleep(3)
@@ -941,7 +970,8 @@ class TUI:
                     target=ffmpeg_worker,
                     args=(job, self.state, self.args.codec, self.args.preset,
                           self.args.quality, self.args.delete, self.args.vr,
-                          self.args.fix_pts, self.args.vr_square),
+                          self.args.fix_pts, self.args.vr_square,
+                          self.args.max_height),
                     daemon=True,
                 )
                 self.state.workers.append(t)
@@ -1229,6 +1259,8 @@ class TUI:
             left += " vr"
         if self.args.vr_square:
             left += "+square"
+        if self.args.max_height:
+            left += f" {self.args.max_height}p"
         left += "] "
         right = f" Elapsed: {ts}  Queued: {pending_count} "
 
@@ -1552,6 +1584,19 @@ def parse_args() -> argparse.Namespace:
                         "fisheye presets map correctly. Never resamples the "
                         "picture; the square-per-eye check is skipped when "
                         "the eyes are already square.")
+    res = p.add_mutually_exclusive_group()
+    res.add_argument("--1440p", dest="max_height", action="store_const",
+                     const=1440,
+                     help="Downscale sources taller than 1440 pixels to 1440p "
+                          "(aspect kept, even dimensions, never upscaled); "
+                          "smaller sources keep their resolution.")
+    res.add_argument("--max-height", dest="max_height", type=int,
+                     metavar="HEIGHT",
+                     help="Downscale sources taller than HEIGHT to that height "
+                          "(aspect kept, even dimensions, never upscaled).")
+    res.add_argument("--preserve-resolution", dest="preserve_resolution",
+                     action="store_true",
+                     help="Keep the source resolution untouched (the default).")
     p.add_argument("--fix-pts", dest="fix_pts", default="auto",
                    choices=["auto", "always", "never"],
                    help="Rebuild the output timeline from decoded frame/sample "
@@ -1576,6 +1621,13 @@ def main():
     # default, same VR/ output tree, same "never downscale" guarantee.
     if args.vr_square:
         args.vr = True
+    if args.vr and args.max_height:
+        print("Error: --vr/--vr-square keeps the source resolution and cannot "
+              "be combined with --1440p/--max-height", file=sys.stderr)
+        sys.exit(1)
+    if args.max_height is not None and args.max_height < 2:
+        print("Error: --max-height must be >= 2", file=sys.stderr)
+        sys.exit(1)
     if args.jobs < 1:
         print("Error: --jobs must be >= 1", file=sys.stderr)
         sys.exit(1)

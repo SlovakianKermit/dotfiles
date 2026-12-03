@@ -1,4 +1,4 @@
-.TH FFMPEG-ENCODE 1 "2026-11-16" "ffmpeg-encode" "User Commands"
+.TH FFMPEG-ENCODE 1 "2026-12-03" "ffmpeg-encode" "User Commands"
 .SH NAME
 ffmpeg-encode \- VAAPI HEVC batch video encoder with curses TUI
 .SH SYNOPSIS
@@ -42,6 +42,19 @@ matrix, primaries and transfer characteristics (instead of swscale's default
 BT.601 matrix and untagged primaries) before the VAAPI encode, so colours stay
 faithful in players that apply their own colour management. Video sources
 retain their existing colour metadata.
+.P
+By default the source resolution is preserved untouched. Optionally,
+.B \-\-1440p
+(or
+.BI \-\-max\-height " HEIGHT" )
+downscales only sources taller than the target to that height, keeping the
+aspect ratio and forcing even dimensions; it never upscales, and sources at
+or below the target are encoded unchanged.
+.B \-\-preserve\-resolution
+states the default explicitly and cannot be combined with the downscaling
+options. Because VR viewers magnify any resolution loss, the downscaling
+options cannot be combined with
+.BR \-\-vr .
 .P
 By default it reads from
 .I /mnt/shared/Compressing
@@ -179,6 +192,28 @@ side\-by\-side capture becomes 3840\(mu1920, that is two 1920\(mu1920 eyes with
 cropped; only the layout is restored. Captures whose eyes are already square
 are encoded unchanged. Because VAAPI has no pad filter, padding runs on system
 memory, so these files are decoded in software while the GPU still encodes.
+.TP
+.B \-\-1440p
+Downscale sources taller than 1440 pixels to a height of 1440, keeping the
+aspect ratio and even dimensions. Shorthand for
+.BR "\-\-max\-height 1440" .
+Sources at or below 1440p are encoded at their original resolution; nothing is
+ever upscaled. Cannot be combined with
+.BR \-\-vr .
+.TP
+.BI \-\-max\-height " HEIGHT"
+Downscale sources taller than
+.I HEIGHT
+pixels to that height, keeping the aspect ratio and even dimensions. Smaller
+sources pass through untouched. Cannot be combined with
+.BR \-\-vr .
+.TP
+.B \-\-preserve\-resolution
+Keep the source resolution untouched. This is the default; the flag exists to
+make the choice explicit. Mutually exclusive with
+.B \-\-1440p
+and
+.BR \-\-max\-height .
 .TP
 .BI \-\-fix\-pts " MODE"
 Rebuild the output timeline from decoded element counts instead of the
@@ -425,6 +460,12 @@ VR batch run into a custom split tree (outputs land in
 .IP
 .EX
 ffmpeg-encode \-\-vr \-i /mnt/shared/Compressing \-o /mnt/shared/Other
+.EE
+.P
+Encode a batch of 4K sources at no more than 1440p, keeping the aspect ratio:
+.IP
+.EX
+ffmpeg-encode \-\-1440p \-i ~/Videos/4k \-o ~/Videos/1440p
 .EE
 .P
 Encode a batch of small files with three parallel jobs:
