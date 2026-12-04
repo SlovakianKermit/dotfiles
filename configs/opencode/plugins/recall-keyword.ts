@@ -1,16 +1,16 @@
 import { Plugin } from "@opencode/plugin"
 
-// Keyword that forces a supermemory lookup. Type "recall <question>" (or "!recall ...").
-const RECALL_KEYWORD = "recall"
+// Keyword that forces a supermemory lookup. Type "recall" anywhere in a user
+// message (optionally "!recall" or "sm:recall"); the rest of the message is
+// used as the search query.
+const RECALL_ALIAS = "recall"
 
 function recallDirective(text: string): string | undefined {
-  const match = text.match(
-    new RegExp(`^\\s*(?:!|sm:)?${RECALL_KEYWORD}\\b[:\\s]*(.*)$`, "is"),
-  )
+  const match = text.match(/\brecall\b[:\s]*(.*)$/is)
   if (!match) return
   const query = match[1].trim() || text.trim()
   return [
-    `MEMORY LOOKUP (keyword "${RECALL_KEYWORD}"):`,
+    `MEMORY LOOKUP (keyword "${RECALL_ALIAS}"):`,
     `Before answering, call the supermemory tool with mode "search" and query: ${JSON.stringify(query)}`,
     "Use anything relevant; ignore it if it is unrelated.",
   ].join("\n")
@@ -19,6 +19,9 @@ function recallDirective(text: string): string | undefined {
 export default Plugin.define({
   id: "recall-keyword",
   async setup(ctx) {
+    // The session "prompt" hook only sees inbound prompt text (the user's
+    // messages), never assistant output or tool results, so the keyword cannot
+    // fire on anything the agent writes.
     await ctx.session.hook("prompt", (event) => {
       const directive = recallDirective(event.prompt.text)
       if (directive) {
