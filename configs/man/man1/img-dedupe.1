@@ -1,0 +1,171 @@
+.TH IMG-DEDUPE 1 2026-12-09 1.0.0 "img-dedupe"
+.SH NAME
+img\-dedupe \- find duplicate images by content without rendering them
+.SH SYNOPSIS
+.B img\-dedupe
+.RI [ options ]
+.I PATH
+.RI [ PATH ... ]
+.SH DESCRIPTION
+.B img\-dedupe
+scans files and directories for images that are copies of one another and
+reports groups of duplicates.  It never opens a viewer, never draws a
+thumbnail to the screen, and sends nothing off the machine: images are decoded
+in a pipe and only digests are retained.
+.P
+Duplicates are detected in three independent ways.
+.IP \(bu 2
+\fBexact\fR \- SHA\-256 of the file bytes.  Files must be byte for byte
+identical.  Cheap, and works even for corrupt or unsupported files.
+.IP \(bu 2
+\fBpixels\fR \- SHA\-256 of the decoded frames as raw RGBA.  EXIF, comments,
+ICC profiles, orientation tags and the container format are stripped first, so
+a PNG, a lossless WebP and a lossless JPEG XL showing the same picture with
+different metadata all hash equal.  Animated files are compared across all
+frames.
+.IP \(bu 2
+\fBnear\fR \- a 128\-bit perceptual signature (horizontal and vertical
+difference hashes) plus a brightness gate.  Survives re\-encoding, format
+conversion and moderate rescaling, so it will also catch a resized or
+re\-compressed copy.  It is approximate by design: review the report before
+letting it delete or move anything.
+.P
+The default mode is \fBcontent\fR (exact plus pixels).  Scanning is
+recursive, case\-insensitive on extensions, skips symlinks, and hashes in
+parallel.  Results are cached under
+.I ~/.cache/img\-dedupe/cache.json
+keyed on path, size and mtime, so repeat scans only decode new or changed
+files.
+.P
+By default nothing is modified.  Add \fB\-\-apply\fR together with
+\fB\-\-move\fR, \fB\-\-delete\fR or \fB\-\-trash\fR to act on the plan.
+.SH OPTIONS
+.TP
+.BR \-M ", " \-\-mode " " content | exact | pixels | near | all
+Detection strategy (default \fBcontent\fR).  \fBall\fR runs every pass and
+merges the results.
+.TP
+.BI \-t " BITS" ", " \-\-threshold " " BITS
+Near mode sensitivity: maximum perceptual distance on the 128\-bit signature,
+0 to 40 (default 4).  Lower is stricter.  Files whose mean brightness differs
+by more than 16 levels are never paired.
+.TP
+.BI \-k " WHICH" ", " \-\-keep " " oldest | newest | largest | first
+Which member of each group survives (default \fBoldest\fR).
+.TP
+.BI \-\-move " DIR"
+Move duplicates into \fIDIR\fR, creating it if needed.  Name clashes get a
+\fB (1)\fR style suffix.  \fIDIR\fR itself is excluded from the scan.
+.TP
+.B \-\-delete
+Permanently unlink duplicates.
+.TP
+.B \-\-trash
+Send duplicates to the desktop trash with \fBgio trash\fR.  Not supported on
+mounts without a trash directory; use \fB\-\-delete\fR there.
+.TP
+.B \-\-apply
+Carry out the chosen action.  Without this flag (or with \fB\-\-dry\-run\fR)
+the plan is only printed.
+.TP
+.BR \-n ", " \-\-dry\-run
+Explicitly suppress all changes; wins over \fB\-\-apply\fR.
+.TP
+.B \-\-json
+Print the report as JSON: scanned count, groups with keep/duplicate paths,
+per\-file reasoning and total reclaimable bytes.
+.TP
+.BI \-\-min\-bytes " N"
+Ignore files smaller than \fIN\fR bytes.
+.TP
+.BI \-\-ext " LIST"
+Comma\- or space\-separated extension allowlist, e.g. \fBjxl,webp,png\fR.
+Overrides the built\-in list (jpg, png, webp, gif, tif, avif, heic, jxl, jp2,
+qoi, tga and friends).
+.TP
+.B \-\-no\-recursive
+Scan only the given directory level.
+.TP
+.B \-\-follow\-symlinks
+Follow symlinked files and directories (off by default).
+.TP
+.BI \-j " N" ", " \-\-jobs " " N
+Parallel decoder processes (default min(8, CPUs)).
+.TP
+.B \-\-no\-cache
+Ignore the on\-disk digest cache for this run.
+.TP
+.BR \-q ", " \-\-quiet
+Print only the summary line.
+.TP
+.BR \-v ", " \-\-verbose
+Report progress, unreadable files and undecodable images on stderr.
+.TP
+.B \-\-version
+Print the version and exit.
+.SH BEHAVIOUR
+The group's keep file is never touched.  Duplicates that already share an inode
+with the keep file (hardlinks) are reported but skipped, and their bytes are
+not counted as reclaimable.
+.P
+A decode failure is never treated as a match.  Files that ImageMagick cannot
+read are excluded from pixel and perceptual passes; in byte mode they still
+compare normally.
+.P
+Because the pixel pass hashes every frame, an animation will not match a still
+frame taken from it.
+.SH "EXIT STATUS"
+.TP
+.B 0
+No duplicates found.
+.TP
+.B 1
+Duplicates found.  This is also the status after a successful
+\fB\-\-apply\fR run, so it is safe to use in scripts.
+.TP
+.B 2
+Usage or environment error, e.g. missing ImageMagick.
+.TP
+.B 130
+Interrupted.
+.SH EXAMPLES
+Report duplicates below the current directory, changing nothing:
+.EX
+img\-dedupe ~/Pictures
+.EE
+.P
+Include resized and re\-encoded copies, keeping the oldest of each group:
+.EX
+img\-dedupe \-M all \-k oldest ~/Pictures
+.EE
+.P
+Quarantine duplicates instead of deleting them, and see what happened:
+.EX
+img\-dedupe ~/Pictures/2024 \-\-move ~/Pictures/_dupes \-\-apply
+.EE
+.P
+Permanently delete exact byte copies from a download folder:
+.EX
+img\-dedupe ~/Downloads \-M exact \-k newest \-\-delete \-\-apply
+.EE
+.P
+Feed a script or a diff tool:
+.EX
+img\-dedupe ~/Pictures \-\-json \-q | jq \-r '.groups[].duplicates[].path'
+.EE
+.SH FILES
+.TP
+.I ~/.cache/img\-dedupe/cache.json
+Digest cache keyed by path, size and mtime.  Deleting it only costs time.
+.SH "SEE ALSO"
+.BR magick (1),
+.BR cjxl (1),
+.BR djxl (1),
+.BR find (1)
+.SH BUGS
+Near mode compares the first frame only, so animated variants share a
+signature with their first frame.  Very flat images (solid colour, smooth
+gradients) carry little perceptual information and can still collide at high
+\fB\-\-threshold\fR values; keep the default and eyeball the report.
+.SH AUTHOR
+Killian.

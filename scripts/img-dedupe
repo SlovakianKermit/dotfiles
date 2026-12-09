@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+# img-dedupe - find duplicate images by file bytes or decoded pixels, never by
+# rendering them.  Nothing leaves the machine; images are decoded in a pipe and
+# only hashes are kept.
+#
+# Copyright (c) 2026 Killian.  MIT licence.
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+# Extensions we consider by default.  Case-insensitive; leading dot optional.
+DEFAULT_EXTS = (
+    "jpg jpeg jpe jfif jif png apng webp gif bmp dib tif tiff avif heic heif "
+    "jxl jp2 j2k jpx qoi tga ppm pgm pnm"
+).split()
+
+MAGICK = shutil.which("magick") or shutil.which("convert")
+IDENTIFY = shutil.which("magick") or shutil.which("identify")
+
+CACHE_VERSION = 1
+
+
+def eprint(*a, **kw):
+    print(*a, file=sys.stderr, **kw)
+
+
+def human(n: int) -> str:
+    """IEC byte size, compact."""
+    f = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if f < 1024 or unit == "TiB":
+            return f"{f:.1f} {unit}" if unit != "B" else f"{int(f)} B"
+        f /= 1024
+    return f"{n} B"
+
+
+class UnionFind:
+    """Union-find with per-element reason tags for why files were linked."""
+
+    def __init__(self, items):
+        self.parent = {i: i for i in items}
+        self.rank = {i: 0 for i in items}
+        self.reason = {i: set() for i in items}
+
+    def find(self, x):
+        root = x
+        while self.parent[root] != root:
+            root = self.parent[root]
+        while self.parent[x] != root:
+            self.parent[x], x = root, self.parent[x]
+        return root
+
+    def union(self, a, b, why: str):
+        ra, rb = self.find(a), self.find(b)
+        self.reason[a].add(why)
+        self.reason[b].add(why)
+        if ra == rb:
+            return
+        if self.rank[ra] < self.rank[rb]:
+            ra, rb = rb, ra
+        self.parent[rb] = ra
+        if self.rank[ra] == self.rank[rb]:
+            self.rank[ra] += 1
+
+    def groups(self):
+        out = {}
+        for i in self.parent:
+            out.setdefault(self.find(i), []).append(i)
+        return [sorted(g) for g in out.values() if len(g) > 1]
+
+
+# ---------------------------------------------------------------- scanning ---
+
+
+def iter_images(roots, exts, recursive, follow):
+    seen = set()
+    for root in roots:
+        p = Path(root).expanduser()
+        if p.is_file():
+            if p.suffix.lower().lstrip(".") in exts:
+                rp = str(p.resolve())
+                if rp not in seen:
+                    seen.add(rp)
+                    yield p
+            continue
+        walker = p.rglob("*") if recursive else p.glob("*")
+        for f in walker:
+            try:
+                if f.is_symlink():
+                    if not follow:
+                        continue
+                    if not f.exists():
+                        continue
+                elif not f.is_file():
+                    continue
+            except OSError:
+                continue
+            if f.suffix.lower().lstrip(".") not in exts:
+                continue
+            key = str(f.resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            yield f
+
+
+# ------------------------------------------------------------------ probes ---
+
+
+def image_dims(path: Path):
+    """Return a tuple of (w, h) per frame, or None if undecodable.
+
+    Only headers are read, so this is cheap and does not touch pixels.
+    """
+    try:
+        r = subprocess.run(
+            [IDENTIFY, "identify", "-format", "%w %h\n", str(path)],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    frames = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            frames.append((int(parts[0]), int(parts[1])))
+        except ValueError:
+            return None
+    return tuple(frames) if frames else None
+
+
+def _run_stream(cmd, timeout=1800):
+    """Run cmd, hashing stdout as it arrives.  Never buffers a whole image."""
+    h = hashlib.sha256()
+    n = 0
+    with tempfile.TemporaryFile() as err:
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
+        except OSError as e:
+            return None, 0, str(e)
+        try:
+            while True:
+                chunk = p.stdout.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                n += len(chunk)
+            rc = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            return None, 0, "timed out"
+        finally:
+            if p.stdout:
+                p.stdout.close()
+        if rc != 0:
+            err.seek(0)
+            msg = err.read().decode("utf-8", "replace").strip().splitlines()
+            return None, 0, (msg[-1] if msg else f"decoder exited {rc}")
+    if n == 0:
+        return None, 0, "decoder produced no pixels"
+    return h.hexdigest(), n, None
+
+
+def pixel_digest(path: Path):
+    """SHA-256 of every decoded frame as raw RGBA, with metadata ignored.
+
+    -auto-orient normalises EXIF rotation, -strip drops profiles/comments/EXIF,
+    so two files that show the same picture with different tags hash equal.
+    """
+    return _run_stream(
+        [MAGICK, str(path), "-auto-orient", "-strip", "-depth", "8", "rgba:-"]
+    )
+
+
+def signature(path: Path):
+    """Perceptual signature of the first frame: (dHashH, dHashV, mean).
+
+    Built from a 9x9 grayscale thumbnail, so it keys on layout and tone and
+    survives re-encoding and moderate rescaling, but is not proof of equality.
+    """
+    try:
+        r = subprocess.run(
+            [MAGICK, f"{path}[0]", "-auto-orient", "-colorspace", "gray",
+             "-resize", "9x9!", "-depth", "8", "gray:-"],
+            capture_output=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 or len(r.stdout) != 81:
+        return None
+    px = r.stdout
+    hor = ver = 0
+    for row in range(8):
+        for col in range(8):
+            i = row * 9 + col
+            hor = (hor << 1) | (1 if px[i] > px[i + 1] else 0)
+            j = col * 9 + row
+            ver = (ver << 1) | (1 if px[j] > px[j + 9] else 0)
+    return [hor, ver, sum(px) // 81]
+
+
+def near_distance(a, b):
+    """Total bit distance plus a hard brightness gate."""
+    if abs(a[2] - b[2]) > 16:
+        return 10_000
+    return bin(a[0] ^ b[0]).count("1") + bin(a[1] ^ b[1]).count("1")
+
+
+def exact_digest(path: Path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            while chunk := fh.read(1 << 20):
+                h.update(chunk)
+    except OSError as e:
+        return None, str(e)
+    return h.hexdigest(), None
+
+
+# ------------------------------------------------------------------- cache ---
+
+
+def cache_file() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return Path(base) / "img-dedupe" / "cache.json"
+
+
+def load_cache(enabled: bool) -> dict:
+    if not enabled:
+        return {}
+    try:
+        with open(cache_file(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if data.get("version") != CACHE_VERSION:
+            return {}
+        return data.get("files", {})
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(files: dict):
+    path = cache_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"version": CACHE_VERSION, "files": files}, fh)
+        os.replace(tmp, path)
+    except OSError as e:
+        eprint(f"img-dedupe: cache not saved ({e})")
+
+
+# -------------------------------------------------------------- near-match ---
+
+
+def _chunk_layout(k: int, bits: int = 128):
+    """Split `bits` bits into k contiguous chunks, widest first."""
+    widths = []
+    base = bits // k
+    for i in range(k):
+        widths.append(base + (1 if i < bits - base * k else 0))
+    out, shift = [], bits
+    for w in widths:
+        shift -= w
+        out.append((shift, (1 << w) - 1))
+    return out
+
+
+def near_links(sigs: dict, threshold: int):
+    """Yield (a, b) pairs within `threshold` bits, using multi-index hashing."""
+    keys = {p: (s[0] << 64) | s[1] for p, s in sigs.items()}
+    k = min(threshold + 1, 8)
+    layout = _chunk_layout(k)
+    buckets = {}
+    for path, bits in keys.items():
+        for idx, (shift, mask) in enumerate(layout):
+            buckets.setdefault((idx, (bits >> shift) & mask), []).append(path)
+    seen = set()
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                pa, pb = members[i], members[j]
+                pair = (pa, pb) if str(pa) < str(pb) else (pb, pa)
+                if pair in seen:
+                    continue
+                if near_distance(sigs[pa], sigs[pb]) <= threshold:
+                    seen.add(pair)
+                    yield pair
+
+
+# ------------------------------------------------------------------ report ---
+
+
+def keep_sort_key(path: Path, mode: str):
+    st = path.stat()
+    if mode == "newest":
+        return (-st.st_mtime, str(path))
+    if mode == "largest":
+        return (-st.st_size, str(path))
+    if mode == "first":
+        return (str(path),)
+    return (st.st_mtime, str(path))  # oldest
+
+
+def unique_dest(dest_dir: Path, src: Path, taken: set) -> Path:
+    cand = dest_dir / src.name
+    stem, suffix = src.stem, src.suffix
+    n = 1
+    while cand.exists() or cand in taken:
+        cand = dest_dir / f"{stem} ({n}){suffix}"
+        n += 1
+    taken.add(cand)
+    return cand
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="img-dedupe",
+        description="Find duplicate images by content without ever rendering "
+                    "them.  Compares file bytes, decoded pixels, or a "
+                    "perceptual hash, then optionally moves/deletes extras.",
+    )
+    ap.add_argument("paths", nargs="+", metavar="PATH",
+                    help="directories or image files to scan")
+    ap.add_argument("-M", "--mode", choices=("content", "exact", "pixels", "near", "all"),
+                    default="content",
+                    help="content = exact+pixels (default); exact = file bytes; "
+                         "pixels = decoded pixels, metadata ignored; near = "
+                         "perceptual, survives re-encode/resize; all = everything")
+    ap.add_argument("-t", "--threshold", type=int, default=4, metavar="BITS",
+                    help="near mode: max perceptual distance on a 128-bit "
+                         "signature, 0-40 (default 4)")
+    ap.add_argument("-k", "--keep", choices=("oldest", "newest", "largest", "first"),
+                    default="oldest", help="which copy to keep (default oldest)")
+    ap.add_argument("--move", metavar="DIR",
+                    help="move duplicates into DIR (created if needed)")
+    ap.add_argument("--delete", action="store_true", help="permanently delete duplicates")
+    ap.add_argument("--trash", action="store_true",
+                    help="send duplicates to the desktop trash (gio trash)")
+    ap.add_argument("--apply", action="store_true",
+                    help="actually perform the move/delete; without it nothing changes")
+    ap.add_argument("-n", "--dry-run", action="store_true",
+                    help="explicitly do not modify anything (default)")
+    ap.add_argument("--json", action="store_true", help="machine-readable report")
+    ap.add_argument("--min-bytes", type=int, default=0, metavar="N",
+                    help="skip files smaller than N bytes")
+    ap.add_argument("--ext", metavar="LIST",
+                    help="comma-separated extensions to scan (overrides default set)")
+    ap.add_argument("--no-recursive", action="store_true", help="do not descend into subdirs")
+    ap.add_argument("--follow-symlinks", action="store_true",
+                    help="follow symlinks (off by default)")
+    ap.add_argument("-j", "--jobs", type=int, default=min(8, (os.cpu_count() or 4)),
+                    metavar="N", help="parallel decoders (default min(8, cpus))")
+    ap.add_argument("--no-cache", action="store_true", help="ignore the hash cache")
+    ap.add_argument("-q", "--quiet", action="store_true", help="only print the summary")
+    ap.add_argument("-v", "--verbose", action="store_true", help="show progress on stderr")
+    ap.add_argument("--version", action="version", version=f"img-dedupe {VERSION}")
+    args = ap.parse_args(argv)
+
+    if not MAGICK:
+        eprint("img-dedupe: ImageMagick (magick/convert) is required")
+        return 2
+    if args.threshold < 0 or args.threshold > 40:
+        ap.error("--threshold must be between 0 and 40")
+    if sum(bool(x) for x in (args.move, args.delete, args.trash)) > 1:
+        ap.error("choose only one of --move, --delete, --trash")
+    if args.apply and not (args.move or args.delete or args.trash):
+        ap.error("--apply needs an action: --move DIR, --delete or --trash")
+    if args.trash and not shutil.which("gio"):
+        ap.error("--trash needs gio (glib2)")
+    if args.move:
+        dest_dir = Path(args.move).expanduser()
+    apply_changes = args.apply and not args.dry_run
+
+    exts = {e.lower().lstrip(".") for e in
+            (args.ext.replace(",", " ").split() if args.ext else DEFAULT_EXTS)}
+    modes = {"content": ("exact", "pixels"), "exact": ("exact",),
+             "pixels": ("pixels",), "near": ("near",),
+             "all": ("exact", "pixels", "near")}[args.mode]
+
+    files = [f for f in iter_images(args.paths, exts, not args.no_recursive,
+                                    args.follow_symlinks)]
+    if args.move:
+        skip = Path(args.move).expanduser().resolve()
+        files = [f for f in files
+                 if skip not in f.resolve().parents and f.resolve() != skip]
+    files = [f for f in files if f.stat().st_size >= args.min_bytes]
+    files.sort(key=lambda p: str(p))
+    if not files:
+        if args.json:
+            print(json.dumps({"files": 0, "groups": [], "reclaimable": 0}))
+        else:
+            eprint("img-dedupe: no images found")
+        return 0
+
+    cache = load_cache(not args.no_cache)
+    new_cache = {}
+    uf = UnionFind(files)
+    stats = {f: f.stat() for f in files}
+
+    def cached(f: Path, key: str, compute):
+        """Look up / compute a value, keyed on path+size+mtime."""
+        st = stats[f]
+        ck = str(f)
+        rec = cache.get(ck)
+        if not (rec and rec.get("size") == st.st_size
+                and rec.get("mtime") == st.st_mtime_ns):
+            rec = {}
+        if key in rec:
+            new_cache[ck] = rec
+            return rec[key]
+        try:
+            val = compute(f)
+        except OSError:
+            return None
+        if val is None:
+            return None
+        rec = dict(rec)
+        rec["size"] = st.st_size
+        rec["mtime"] = st.st_mtime_ns
+        rec[key] = val
+        new_cache[ck] = rec
+        return val
+
+    # -- stage 1: identical bytes -------------------------------------------
+    if "exact" in modes:
+        by_size = {}
+        for f in files:
+            by_size.setdefault(stats[f].st_size, []).append(f)
+        cands = [f for group in by_size.values() if len(group) > 1 for f in group]
+        if args.verbose:
+            eprint(f"img-dedupe: byte-hashing {len(cands)} of {len(files)} files")
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            digests = dict(zip(cands, pool.map(
+                lambda f: cached(f, "exact", lambda p: exact_digest(p)[0]), cands)))
+        buckets = {}
+        for f, d in digests.items():
+            if d:
+                buckets.setdefault(d, []).append(f)
+        for members in buckets.values():
+            for other in members[1:]:
+                uf.union(members[0], other, "exact")
+
+    # -- stage 2: identical decoded pixels ----------------------------------
+    if "pixels" in modes:
+        by_dims = {}
+        dims_ok = [f for f in files]
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            dims = dict(zip(dims_ok, pool.map(
+                lambda f: cached(f, "dims", image_dims), dims_ok)))
+        for f, d in dims.items():
+            if d:
+                by_dims.setdefault(tuple(tuple(x) for x in d), []).append(f)
+        bad_dims = [f for f in files if not dims.get(f)]
+        if bad_dims and args.verbose:
+            eprint(f"img-dedupe: {len(bad_dims)} file(s) not readable as images, "
+                   f"e.g. {bad_dims[0]}")
+        cands = [f for group in by_dims.values() if len(group) > 1 for f in group]
+        if args.verbose:
+            eprint(f"img-dedupe: decoding {len(cands)} of {len(files)} files")
+        def pix(f):
+            return cached(f, "pixels", lambda p: pixel_digest(p)[0])
+
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            digests = dict(zip(cands, pool.map(pix, cands)))
+        buckets = {}
+        for f, d in digests.items():
+            if d:
+                buckets.setdefault(d, []).append(f)
+        undecodable = [f for f in cands if digests[f] is None]
+        if undecodable and args.verbose:
+            eprint(f"img-dedupe: {len(undecodable)} file(s) could not be decoded, "
+                   f"e.g. {undecodable[0]}")
+        for members in buckets.values():
+            for other in members[1:]:
+                uf.union(members[0], other, "pixels")
+
+    # -- stage 3: perceptual near-duplicates --------------------------------
+    if "near" in modes:
+        if args.verbose:
+            eprint(f"img-dedupe: perceptual hashing {len(files)} files")
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            hashes = dict(zip(files, pool.map(
+                lambda f: cached(f, "sig", signature), files)))
+        hashes = {f: h for f, h in hashes.items() if h is not None}
+        for a, b in near_links(hashes, args.threshold):
+            uf.union(a, b, f"near<={args.threshold}")
+        if args.verbose:
+            eprint(f"img-dedupe: {len(hashes)} perceptual hashes")
+
+    if not args.no_cache:
+        save_cache(new_cache)
+
+    # -- build the plan -----------------------------------------------------
+    groups = uf.groups()
+    plan = []
+    for members in groups:
+        keep = min(members, key=lambda p: keep_sort_key(p, args.keep))
+        dupes = [p for p in members if p != keep]
+        reasons = {p: sorted(uf.reason[p]) for p in members}
+        plan.append({"keep": keep, "dupes": dupes, "reasons": reasons})
+    plan.sort(key=lambda g: (-sum(stats[d].st_size for d in g["dupes"]), str(g["keep"])))
+
+    total = sum(stats[d].st_size for g in plan for d in g["dupes"]
+                if (stats[d].st_ino, stats[d].st_dev)
+                != (stats[g["keep"]].st_ino, stats[g["keep"]].st_dev))
+
+    # -- output -------------------------------------------------------------
+    if args.json:
+        doc = {
+            "scanned": len(files),
+            "groups": [
+                {
+                    "keep": str(g["keep"]),
+                    "duplicates": [
+                        {"path": str(d), "bytes": stats[d].st_size,
+                         "reason": g["reasons"][d]}
+                        for d in g["dupes"]
+                    ],
+                }
+                for g in plan
+            ],
+            "reclaimable": total,
+            "applied": apply_changes,
+        }
+        print(json.dumps(doc, indent=2))
+    elif not args.quiet:
+        for g in plan:
+            same_inode = all(stats[d].st_ino == stats[g["keep"]].st_ino and
+                             stats[d].st_dev == stats[g["keep"]].st_dev
+                             for d in g["dupes"])
+            print(f"keep  {g['keep']}  ({human(stats[g['keep']].st_size)})")
+            for d in g["dupes"]:
+                why = "+".join(g["reasons"][d])
+                print(f"dupe  {d}  ({human(stats[d].st_size)})  [{why}]")
+            if same_inode:
+                print("      already hardlinked - no space reclaimed")
+            print()
+    if not args.json:
+        if plan:
+            print(f"{len(plan)} duplicate group(s), {len(files)} file(s) scanned, "
+                  f"{human(total)} reclaimable")
+        else:
+            print(f"no duplicates among {len(files)} file(s)")
+
+    # -- act ----------------------------------------------------------------
+    if plan and apply_changes:
+        dest_dir = Path(args.move).expanduser() if args.move else None
+        if dest_dir:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        taken, moved, removed, failed = set(), 0, 0, 0
+        for g in plan:
+            for d in g["dupes"]:
+                try:
+                    if dest_dir:
+                        if stats[d].st_ino == stats[g["keep"]].st_ino:
+                            continue
+                        target = unique_dest(dest_dir, d, taken)
+                        shutil.move(str(d), str(target))
+                        moved += 1
+                        if not args.quiet:
+                            print(f"moved  {d} -> {target}")
+                    elif args.trash:
+                        if stats[d].st_ino == stats[g["keep"]].st_ino:
+                            continue
+                        r = subprocess.run(["gio", "trash", "--", str(d)],
+                                           capture_output=True, text=True)
+                        if r.returncode != 0:
+                            raise OSError((r.stderr.strip() or "gio trash failed")
+                                          + " (use --delete for mounts "
+                                            "without a trash)")
+                        removed += 1
+                        if not args.quiet:
+                            print(f"trashed {d}")
+                    else:  # --delete
+                        if stats[d].st_ino == stats[g["keep"]].st_ino:
+                            continue
+                        d.unlink()
+                        removed += 1
+                        if not args.quiet:
+                            print(f"deleted {d}")
+                except OSError as e:
+                    failed += 1
+                    eprint(f"img-dedupe: failed on {d}: {e}")
+        if not args.quiet:
+            bits = []
+            if moved:
+                bits.append(f"moved {moved}")
+            if removed:
+                bits.append(f"removed {removed}")
+            if failed:
+                bits.append(f"failed {failed}")
+            print("done: " + (", ".join(bits) or "nothing to do"))
+    elif plan:
+        eprint("dry-run: nothing changed; add --apply to act")
+
+    return 1 if plan else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
