@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# complock-update - install a CompLock pack zip into Deadlock, keeping DMM search paths.
+#
+# CompLock ships its own gameinfo.gi. A Steam game update overwrites it, which
+# removes CompLock's cvars; this script puts them back. The live file's
+# SearchPaths block (which DMM maintains) is kept, and r_aspectratio is
+# commented out because it overrides FOV and breaks HUD scaling on 16:9.
+set -euo pipefail
+
+PROG=${0##*/}
+DEFAULT_GAME="$HOME/.local/share/Steam/steamapps/common/Deadlock/game/citadel"
+GAME=$DEFAULT_GAME
+ZIP=
+DRY_RUN=0
+
+usage() {
+  cat <<EOF
+Usage: $PROG [OPTIONS] [ZIP]
+
+Install a CompLock pack zip into Deadlock.
+
+Arguments:
+  ZIP                 CompLock pack zip (default: newest
+                      ~/Downloads/CompLock-pack*.zip)
+
+Options:
+  -g, --game DIR      Deadlock citadel dir (default: $DEFAULT_GAME)
+  -n, --dry-run       Show what would change; write nothing
+  -h, --help          Show this help
+EOF
+}
+
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+log() { printf '%s\n' "$*"; }
+
+while (($#)); do
+  case $1 in
+    -g|--game)   (($# >= 2)) || die "missing value for $1"; GAME=$2; shift 2 ;;
+    -n|--dry-run) DRY_RUN=1; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    --)          shift; break ;;
+    -*)          die "unknown option: $1 (try --help)" ;;
+    *)           [[ -z $ZIP ]] || die "more than one zip given"; ZIP=$1; shift ;;
+  esac
+done
+
+[[ -d $GAME ]] || die "not a directory: $GAME"
+ADDONS=$GAME/addons
+GAMEINFO=$GAME/gameinfo.gi
+[[ -d $ADDONS ]] || die "addons dir not found: $ADDONS"
+
+if [[ -z $ZIP ]]; then
+  ZIP=$(find "$HOME/Downloads" -maxdepth 1 -type f -name 'CompLock-pack*.zip' \
+          -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
+  [[ -n $ZIP ]] || die "no CompLock pack zip given and none found in ~/Downloads"
+fi
+[[ -f $ZIP ]] || die "zip not found: $ZIP"
+
+command -v unzip >/dev/null || die "unzip is required"
+command -v python3 >/dev/null || die "python3 is required"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/complock-update.XXXXXX")
+trap 'rm -rf -- "$TMP"' EXIT
+
+log "Zip:  $ZIP"
+unzip -q "$ZIP" -d "$TMP"
+
+SRC=$(find "$TMP" -type d -path '*/game/citadel' | head -1)
+[[ -n $SRC ]] || die "zip does not contain game/citadel"
+[[ -f $SRC/gameinfo.gi ]] || die "zip has no gameinfo.gi"
+[[ -f $SRC/addons/pak01_dir.vpk ]] || die "zip has no addons/pak01_dir.vpk"
+
+mapfile -t PAKS < <(find "$SRC/addons" -maxdepth 1 -type f -name 'pak*_dir.vpk' | sort -V)
+((${#PAKS[@]})) || die "zip has no pak*_dir.vpk files"
+
+log "Game: $GAME"
+log "Paks: ${#PAKS[@]}"
+
+STAMP=$(date +%Y%m%d-%H%M%S)
+BACKUP="$HOME/Deadlock-mod-backup/complock-update-$STAMP"
+
+if ((DRY_RUN)); then
+  log "[dry-run] would back up to $BACKUP"
+else
+  mkdir -p "$BACKUP"
+  for p in "${PAKS[@]}"; do
+    b=$(basename "$p")
+    [[ -f $ADDONS/$b ]] && cp -a "$ADDONS/$b" "$BACKUP/$b"
+  done
+  [[ -f $GAMEINFO ]] && cp -a "$GAMEINFO" "$BACKUP/gameinfo.gi"
+  [[ -f $ADDONS/mods.txt ]] && cp -a "$ADDONS/mods.txt" "$BACKUP/mods.txt"
+  log "Backup: $BACKUP"
+fi
+
+for p in "${PAKS[@]}"; do
+  b=$(basename "$p")
+  if ((DRY_RUN)); then
+    log "[dry-run] copy $b"
+    continue
+  fi
+  cp -f "$p" "$ADDONS/$b"
+  src_sum=$(md5sum "$p" | cut -d' ' -f1)
+  dst_sum=$(md5sum "$ADDONS/$b" | cut -d' ' -f1)
+  [[ $src_sum == "$dst_sum" ]] || die "checksum mismatch after copying $b"
+  log "  $b  $dst_sum"
+done
+
+if [[ -f $SRC/addons/mods.txt ]] && ((!DRY_RUN)); then
+  cp -f "$SRC/addons/mods.txt" "$ADDONS/mods.txt"
+fi
+
+if ((DRY_RUN)); then
+  log "[dry-run] would merge gameinfo.gi (keep live SearchPaths, disable r_aspectratio)"
+  log "Done (dry run)."
+  exit 0
+fi
+
+SRC_GAMEINFO=$SRC/gameinfo.gi LIVE_GAMEINFO=$GAMEINFO \
+python3 - <<'PY'
+import os, re, shutil, sys, tempfile
+
+src = os.environ["SRC_GAMEINFO"]
+live = os.environ["LIVE_GAMEINFO"]
+base = open(src, encoding="utf-8", errors="surrogateescape").read()
+live_text = open(live, encoding="utf-8", errors="surrogateescape").read() if os.path.exists(live) else ""
+
+search_re = re.compile(r"(?ms)^[ \t]*SearchPaths\s*\{(?:[^{}]|\n)*?\}")
+dmm_re = re.compile(
+    r"(?ms)^[ \t]*// Deadlock Mod Manager - Start[^\n]*\n"
+    r"(?:.*?)^[ \t]*// Deadlock Mod Manager - End[^\n]*$"
+)
+
+def brace_ok(s):
+    return s.count("{") == s.count("}")
+
+live_block = None
+if live_text:
+    dm = dmm_re.search(live_text)
+    if dm and "citadel/addons" in dm.group(0):
+        live_block = dm.group(0)
+    else:
+        m = search_re.search(live_text)
+        if m and "citadel/addons" in m.group(0):
+            live_block = m.group(0)
+
+m = search_re.search(base)
+if not m:
+    sys.exit("gameinfo.gi in zip has no SearchPaths block")
+if live_block:
+    base = base[:m.start()] + live_block + base[m.end():]
+    used = "live (DMM) SearchPaths"
+else:
+    used = "zip SearchPaths (no DMM block found in live file)"
+
+# Comment out r_aspectratio: it forces FOV/HUD geometry and is wrong on 16:9.
+aspect_re = re.compile(r'(?m)^(?P<indent>\s*)"r_aspectratio"\s+"(?P<val>[^"]*)"(?P<tail>.*)$')
+def repl(mo):
+    if mo.group("indent").lstrip().startswith("//"):
+        return mo.group(0)
+    return (f'{mo.group("indent")}// "r_aspectratio" "{mo.group("val")}"'
+            f'{mo.group("tail")}  // disabled: FOV override breaks HUD on 16:9')
+base, aspect_n = aspect_re.subn(repl, base)
+
+if not brace_ok(base):
+    sys.exit("refusing to write gameinfo.gi: unbalanced braces")
+
+if "citadel/addons" not in base:
+    sys.exit("refusing to write gameinfo.gi: citadel/addons search path missing")
+
+d = os.path.dirname(live) or "."
+fd, tmp = tempfile.mkstemp(prefix=".gameinfo.", dir=d)
+with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+    f.write(base)
+if os.path.exists(live):
+    shutil.copymode(live, tmp)
+os.replace(tmp, live)
+
+print(f"  gameinfo.gi  SearchPaths: {used}; r_aspectratio disabled: {aspect_n}")
+PY
+
+log "Done. CompLock installed."
+if [[ ! -s $GAMEINFO ]] || ! grep -q '"citadel_unit_status_healthbar_highlight_speed"' "$GAMEINFO"; then
+  die "gameinfo.gi does not contain CompLock cvars after update"
+fi
+log "Note: a Steam game update can overwrite gameinfo.gi again; just rerun $PROG."

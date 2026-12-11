@@ -1,0 +1,90 @@
+.TH COMPLOCK-UPDATE 1 "2026-12-11" "complock-update" "User Commands"
+.SH NAME
+complock-update \- install a CompLock pack zip into Deadlock
+.SH SYNOPSIS
+.B complock-update
+[\fIOPTIONS\fP] [\fIZIP\fP]
+.SH DESCRIPTION
+.B complock-update
+installs a CompLock pack (as shipped by deadlockconfig.com) into a Deadlock
+installation. It extracts the pack, copies its
+.B pak*_dir.vpk
+files into
+.IR game/citadel/addons/ ,
+and installs CompLock's
+.B gameinfo.gi
+cvars.
+.P
+CompLock ships its own
+.BR gameinfo.gi ,
+which a Steam game update overwrites; that removes CompLock's engine cvars and
+is why the script exists. The live file's
+.B SearchPaths
+block is preserved, including DMM's
+.B citadel/dmm_localization_default
+and
+.B citadel/addons
+entries, so Deadlock Mod Manager keeps working. The pack's
+.B r_aspectratio
+line is commented out because that cvar forces a field-of-view/HUD geometry
+that is wrong on a 16:9 panel.
+.P
+Before writing anything, the script copies the affected paks and
+.B gameinfo.gi
+to
+.RI ~/Deadlock-mod-backup/complock-update- TIMESTAMP /.
+Every copied pak is verified by MD5. The result is refused if braces are
+unbalanced or the addons search path is missing. Unrelated mods and the DMM
+manifest are not touched.
+.P
+If
+.I ZIP
+is omitted, the newest
+.B ~/Downloads/CompLock-pack*.zip
+by modification time is used.
+.SH OPTIONS
+.TP
+.BR \-g ", " \-\-game " " \fIDIR\fP
+Deadlock
+.B citadel
+directory. Default:
+.IR ~/.local/share/Steam/steamapps/common/Deadlock/game/citadel .
+.TP
+.BR \-n ", " \-\-dry-run
+Print the paks that would be copied and the gameinfo merge that would happen,
+then exit without writing.
+.TP
+.BR \-h ", " \-\-help
+Show usage.
+.SH EXAMPLES
+Install the newest pack in the Downloads folder:
+.EX
+complock-update
+.EE
+.P
+Install a specific zip:
+.EX
+complock-update "/home/killian/Downloads/CompLock-pack (3).zip"
+.EE
+.P
+Preview without changing anything:
+.EX
+complock-update \-\-dry-run
+.EE
+.SH FILES
+.TP
+.I ~/.local/share/Steam/steamapps/common/Deadlock/game/citadel/gameinfo.gi
+Live gameinfo; CompLock cvars are installed here.
+.TP
+.I ~/.local/share/Steam/steamapps/common/Deadlock/game/citadel/addons/
+Live pak directory.
+.TP
+.I ~/Deadlock-mod-backup/complock-update-*/
+Timestamped rollback copies of the overwritten files.
+.SH EXIT STATUS
+Returns 0 on success, 1 on any error. On error nothing is written beyond a
+completed backup and any paks already copied.
+.SH SEE ALSO
+.BR unzip (1),
+.BR python3 (1),
+.BR dotfiles-sync (1)
