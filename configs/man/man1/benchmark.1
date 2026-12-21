@@ -1,0 +1,55 @@
+.TH BENCHMARK 1 "2026-12-21" "1.0" "User Commands"
+.SH NAME
+benchmark \- measure end-to-end speed of compress-jxl.sh on a fixed image corpus
+.SH SYNOPSIS
+.B benchmark.py
+[\fB\-r\fR \fIruns\fP]
+[\fB\-q\fR \fIquality\fP]
+[\fB\-e\fR \fIeffort\fP]
+[\fB\-t\fR \fIthreads\fP]
+[\fB\-\-corpus\-dir\fR \fIdir\fP]
+[\fB\-\-regenerate\fP]
+[\fB\-\-json\fP]
+.SH DESCRIPTION
+Generates a deterministic corpus of PNG and JPEG images of various sizes and
+colour modes (RGB, RGBA, 512x512 up to 3840x2160), caches it under
+.IR /tmp/opencode/compress\-jxl\-bench\-corpus ,
+and runs
+.BR compress-jxl.sh (1)
+on a fresh copy of the corpus for every timed repetition. A fresh copy is
+required because the compression script deletes or replaces its inputs.
+.P
+The output reports each run's wall time, median/min/max times, input
+throughput in MB/s, and per-file output sizes. Quality metrics are not
+measured; the benchmark is strictly for speed.
+.SH OPTIONS
+.TP
+.BR \-r ", " \-\-repeats " \fIruns\fP"
+Number of timed runs (default: 3).
+.TP
+.BR \-q ", " \-\-quality " \fIquality\fP"
+JPEG XL quality passed to compress-jxl.sh (default: 85).
+.TP
+.BR \-e ", " \-\-effort " \fIeffort\fP"
+Encoder effort passed to compress-jxl.sh (default: 3).
+.TP
+.BR \-t ", " \-\-threads " \fIthreads\fP"
+Parallel job count passed to compress-jxl.sh (default: number of CPU cores).
+.TP
+.BI \-\-corpus\-dir " dir"
+Directory used to cache the generated corpus.
+.TP
+.B \-\-regenerate
+Regenerate the cached corpus even if it already exists.
+.TP
+.B \-\-json
+Print only a machine-readable JSON summary.
+.SH EXAMPLES
+.EX
+benchmark.py
+benchmark.py \-r 5 \-q 85 \-e 3 \-t 12
+benchmark.py \-\-json > before.json
+.EE
+.SH SEE ALSO
+.BR compress\-jxl.sh (1),
+.BR cjxl (1)
