@@ -12,7 +12,8 @@ benchmark \- measure end-to-end speed of compress-jxl.sh on a fixed image corpus
 [\fB\-\-json\fP]
 .SH DESCRIPTION
 Generates a deterministic corpus of PNG and JPEG images of various sizes and
-colour modes (RGB, RGBA, 512x512 up to 3840x2160), caches it under
+colour modes (RGB, RGBA, 512x512 up to 3840x2160, plus 24 smaller tiles),
+caches it under
 .IR /tmp/opencode/compress\-jxl\-bench\-corpus ,
 and runs
 .BR compress-jxl.sh (1)

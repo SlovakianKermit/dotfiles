@@ -21,7 +21,7 @@ from PIL import Image, PngImagePlugin
 
 SCRIPT = os.path.join(os.path.expanduser("~"), ".local", "bin", "compress-jxl.sh")
 CORPUS_DIR = "/tmp/opencode/compress-jxl-bench-corpus"
-CORPUS_VERSION = 2
+CORPUS_VERSION = 3
 
 # name, width, height, mode, format, seed
 # Every file must have a unique stem: compress-jxl.sh maps foo.png/foo.jpg to foo.jxl.
@@ -39,6 +39,15 @@ SPECS = [
     ("3840x2160_rgb_png.png", 3840, 2160, "RGB", "PNG", 11),
     ("3840x2160_rgb_jpg.jpg", 3840, 2160, "RGB", "JPEG", 12),
 ]
+
+# Many smaller tiles exercise batch overhead, per-file Python metadata scanning,
+# and parallel scheduling across more files than CPU cores.
+for _i in range(24):
+    _fmt = "PNG" if _i % 3 != 1 else "JPEG"
+    _ext = "png" if _fmt == "PNG" else "jpg"
+    _mode = "RGBA" if (_fmt == "PNG" and _i % 5 == 0) else "RGB"
+    _w = 768 if _i % 4 == 2 else 1024
+    SPECS.append((f"tile_{_i:02d}_{_w}_{_ext}.{_ext}", _w, _w, _mode, _fmt, 100 + _i))
 
 
 def make_image(w, h, mode, seed):
