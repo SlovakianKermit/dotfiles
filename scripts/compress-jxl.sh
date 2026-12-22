@@ -312,9 +312,12 @@ def main():
     args = sys.argv[1:]
     if args and args[0] == "--batch":
         manifest = args[1]
+        listfile = args[2]
         wd = os.path.dirname(manifest)
         rows = []
-        for i, path in enumerate(args[2:]):
+        with open(listfile, encoding="utf-8", errors="surrogateescape") as lf:
+            paths = [ln.rstrip("\n") for ln in lf if ln.rstrip("\n")]
+        for i, path in enumerate(paths):
             prefix = os.path.join(wd, "m_%d" % i)
             ext = path.rsplit(".", 1)[-1].lower()
             r = parse_png(path) if ext == "png" else parse_jpeg(path) if ext in ("jpg", "jpeg") else None
@@ -415,8 +418,7 @@ LOCK_FILE="/tmp/jxl_lock.$$"
 find "$BASE" "${PRUNE_ARGS[@]}" -type f \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" \) -print >"$TEMP_LIST"
 TOTAL=$(wc -l <"$TEMP_LIST")
 if [ "$TOTAL" -gt 0 ]; then
-  mapfile -t _FILES < "$TEMP_LIST"
-  python3 "$SCAN_PY" --batch "$MANIFEST" "${_FILES[@]}" 2>/dev/null || true
+  python3 "$SCAN_PY" --batch "$MANIFEST" "$TEMP_LIST" || true
 fi
 
 SIZE_DESC="no downscale"
