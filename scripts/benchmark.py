@@ -21,7 +21,7 @@ from PIL import Image, PngImagePlugin
 
 SCRIPT = os.path.join(os.path.expanduser("~"), ".local", "bin", "compress-jxl.sh")
 CORPUS_DIR = "/tmp/opencode/compress-jxl-bench-corpus"
-CORPUS_VERSION = 3
+CORPUS_VERSION = 4
 
 # name, width, height, mode, format, seed
 # Every file must have a unique stem: compress-jxl.sh maps foo.png/foo.jpg to foo.jxl.
@@ -48,6 +48,13 @@ for _i in range(24):
     _mode = "RGBA" if (_fmt == "PNG" and _i % 5 == 0) else "RGB"
     _w = 768 if _i % 4 == 2 else 1024
     SPECS.append((f"tile_{_i:02d}_{_w}_{_ext}.{_ext}", _w, _w, _mode, _fmt, 100 + _i))
+
+# 10x sustained workload: 9 additional replicas of the same synthetic pattern
+# with unique stems and different seeds, keeping the original 36 entries above.
+_base_specs = list(SPECS)
+for _rep in range(1, 10):
+    for _name, _w, _h, _mode, _fmt, _seed in _base_specs:
+        SPECS.append((f"r{_rep}_{_name}", _w, _h, _mode, _fmt, _seed + _rep * 1000))
 
 
 def make_image(w, h, mode, seed):

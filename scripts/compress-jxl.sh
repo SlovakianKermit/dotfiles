@@ -161,7 +161,7 @@ fi
 SCAN_PY=$(mktemp /tmp/jxl_scan.XXXXXX.py)
 
 cat >"$SCAN_PY" <<'PY'
-import sys, struct, zlib
+import sys, os, struct, zlib
 import xml.etree.ElementTree as ET
 
 NS = "https://ns.muqiu.dev/png-text/1.0/"
@@ -272,6 +272,8 @@ def parse_jpeg(path):
                 icc = True
             if 0xC0 <= m[0] <= 0xCF and m not in (b"\xc4", b"\xc8", b"\xcc"):
                 h, w = struct.unpack(">HH", seg[1:5])
+            if m == b"\xda":
+                break
     return w, h, 8, 2, icc, exif, xmp, {}
 
 
@@ -307,6 +309,44 @@ def build_xmp(texts, native):
 
 
 def main():
+    args = sys.argv[1:]
+    if args and args[0] == "--batch":
+        manifest = args[1]
+        wd = os.path.dirname(manifest)
+        rows = []
+        for i, path in enumerate(args[2:]):
+            prefix = os.path.join(wd, "m_%d" % i)
+            ext = path.rsplit(".", 1)[-1].lower()
+            r = parse_png(path) if ext == "png" else parse_jpeg(path) if ext in ("jpg", "jpeg") else None
+            if not r:
+                w = h = "-"
+                bd = ct = "0"
+                icc = 0
+                exif = native_xmp = None
+                texts = {}
+            else:
+                w, h, bd, ct, icc, exif, native_xmp, texts = r
+            exif_out = xmp_out = "-"
+            if exif:
+                exif_out = prefix + ".exif"
+                with open(exif_out, "wb") as f:
+                    f.write(exif)
+            if native_xmp or texts:
+                xmp_out = prefix + ".xmp"
+                with open(xmp_out, "w", encoding="utf-8") as f:
+                    f.write(build_xmp(texts, native_xmp))
+            try:
+                key = int(w) * int(h)
+            except Exception:
+                key = os.path.getsize(path)
+            line = "\t".join([path, str(w), str(h), str(bd), str(ct),
+                               "1" if icc else "0", exif_out, xmp_out])
+            rows.append((key, line))
+        rows.sort(key=lambda x: -x[0])
+        with open(manifest, "w", encoding="utf-8") as f:
+            for _, line in rows:
+                f.write(line + "\n")
+        return
     path, prefix = sys.argv[1], sys.argv[2]
     ext = path.rsplit(".", 1)[-1].lower()
     r = parse_png(path) if ext == "png" else parse_jpeg(path) if ext in ("jpg", "jpeg") else None
@@ -334,6 +374,7 @@ cd /tmp || exit 1
 MAIN_PID=$$
 WORK_DIR="/tmp/jxl_meta_${MAIN_PID}"
 mkdir -p "$WORK_DIR"
+MANIFEST="${WORK_DIR}/manifest.tsv"
 
 cleanup() {
   rm -f "${TEMP_LIST:-}" "${COUNT_FILE:-}" "${SKIPPED_FILE:-}" "${SAVED_FILE:-}" "${TOTAL_IN_FILE:-}" "${LOCK_FILE:-}" "${SCAN_PY:-}" 2>/dev/null
@@ -373,6 +414,10 @@ LOCK_FILE="/tmp/jxl_lock.$$"
 
 find "$BASE" "${PRUNE_ARGS[@]}" -type f \( -iname "*.jpg" -o -iname "*.jpeg" -o -iname "*.png" \) -print >"$TEMP_LIST"
 TOTAL=$(wc -l <"$TEMP_LIST")
+if [ "$TOTAL" -gt 0 ]; then
+  mapfile -t _FILES < "$TEMP_LIST"
+  python3 "$SCAN_PY" --batch "$MANIFEST" "${_FILES[@]}" 2>/dev/null || true
+fi
 
 SIZE_DESC="no downscale"
 [ "$TARGET_W" -gt 0 ] && SIZE_DESC="max ${TARGET_W}x${TARGET_H}"
@@ -402,9 +447,10 @@ export TOTAL QUALITY EFFORT TARGET_W TARGET_H \
 
 # ── Per-file worker ───────────────────────────────────────
 process_file() {
-  local f="$1"
-  local dir file name output n in_size out_size saved
-  local img_w img_h img_bd img_ct img_icc exif_path xmp_path
+  local line="$1"
+  local f img_w img_h img_bd img_ct img_icc exif_path xmp_path
+  IFS=$'\t' read -r f img_w img_h img_bd img_ct img_icc exif_path xmp_path <<< "$line"
+  local dir file name output n in_size out_size saved out_kb in_kb
   local src tmp_resized tmp_out fmt_args meta_args
 
   dir="$(dirname "$f")"
@@ -417,11 +463,6 @@ process_file() {
   output="$dir/$name.jxl"
   in_size=$(stat -c%s "$f" 2>/dev/null || echo 0)
   in_kb=$((in_size / 1024))
-
-  local prefix="${WORK_DIR}/m_${MAIN_PID}_${RANDOM}"
-  read -r img_w img_h img_bd img_ct img_icc exif_path xmp_path < <(
-    python3 "$SCAN_PY" "$f" "$prefix" 2>/dev/null
-  ) || true
 
   # ── Optional downscale ──────────────────────────────────
   tmp_resized=""
@@ -496,12 +537,11 @@ process_file() {
     echo -e "${RED}✗ Failed: $file${RESET}" >&2
   fi
 
-  rm -f "${prefix}.exif" "${prefix}.xmp" 2>/dev/null || true
 }
 export -f process_file
 
 # ── Run ───────────────────────────────────────────────────
-cat "$TEMP_LIST" | xargs -d '\n' -P "$THREADS" -I {} bash -c 'process_file "$@"' _ {}
+xargs -d '\n' -P "$THREADS" -I {} bash -c 'process_file "$1"' _ {} < "$MANIFEST"
 
 # ── Summary ───────────────────────────────────────────────
 END_TIME=$(date +%s)
