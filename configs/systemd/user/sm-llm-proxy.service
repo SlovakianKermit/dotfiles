@@ -10,6 +10,10 @@ PartOf=supermemory.service
 Type=simple
 ExecStart=%h/.local/bin/sm-llm-proxy --port 8787
 Environment=SM_PROXY_REASONING_EFFORT=low
+Environment=SM_PROXY_MAX_TOKENS=2048
+Environment=SM_PROXY_MAX_PROMPT_TOKENS=40000
+Environment=SM_PROXY_DAILY_TOKEN_BUDGET=50000
+Environment=SM_PROXY_DAILY_REQUEST_LIMIT=100
 Restart=on-failure
 RestartSec=3
 

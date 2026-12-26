@@ -53,6 +53,83 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+class DailyBudget:
+    """Hard daily cap on billable tokens and requests, persisted via the usage log.
+
+    Billable tokens are uncached prompt tokens plus completion tokens; cached
+    prompt tokens are cheap and excluded.  The ledger (requests.jsonl) is the
+    source of truth, so restarts do not reset the budget for the UTC day.
+    """
+
+    def __init__(self, log_path: str, token_budget: int, request_limit: int) -> None:
+        self.log_path = log_path
+        self.token_budget = token_budget
+        self.request_limit = request_limit
+        self.lock = threading.Lock()
+        self.day = utc_now()[:10]
+        self.billable = 0
+        self.requests = 0
+        self.reserved = 0
+        self._load_today()
+
+    @staticmethod
+    def billable_from_record(record: dict) -> int:
+        prompt = record.get("prompt_tokens") or 0
+        cached = record.get("cached_tokens") or 0
+        completion = record.get("completion_tokens") or 0
+        return max(0, int(prompt) - int(cached)) + max(0, int(completion))
+
+    def _load_today(self) -> None:
+        try:
+            with open(self.log_path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(record, dict) or record.get("ts", "")[:10] != self.day:
+                        continue
+                    if record.get("blocked"):
+                        continue
+                    if "/chat/completions" in str(record.get("path", "")):
+                        if "prompt_tokens" in record or "completion_tokens" in record:
+                            self.billable += self.billable_from_record(record)
+                        self.requests += 1
+        except OSError:
+            pass
+
+    def _roll(self) -> None:
+        today = utc_now()[:10]
+        if today != self.day:
+            self.day = today
+            self.billable = 0
+            self.requests = 0
+            self.reserved = 0
+
+    def try_acquire(self, reserve_tokens: int) -> tuple[bool, str | None]:
+        with self.lock:
+            self._roll()
+            if self.request_limit and self.requests >= self.request_limit:
+                return False, f"daily request limit {self.request_limit} reached"
+            if self.token_budget:
+                if self.billable + self.reserved >= self.token_budget:
+                    return False, f"daily token budget {self.token_budget} reached"
+                if self.billable + self.reserved + max(0, reserve_tokens) > self.token_budget:
+                    return False, f"daily token budget {self.token_budget} would be exceeded"
+            self.requests += 1
+            self.reserved += max(0, reserve_tokens)
+            return True, None
+
+    def settle(self, reserved: int, billable: int) -> None:
+        with self.lock:
+            self._roll()
+            self.reserved = max(0, self.reserved - max(0, reserved))
+            self.billable += max(0, billable)
+
+
 def inject_options(payload: dict, args) -> dict:
     """Add reasoning_effort / stream_options without disturbing other fields."""
     if args.reasoning_effort and "reasoning_effort" not in payload:
@@ -151,6 +228,63 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 request_json = inject_options(request_json, self.server.args)
                 body = json.dumps(request_json).encode()
 
+        budgeted = isinstance(request_json, dict) and "chat/completions" in path
+        reserved = 0
+        if budgeted:
+            estimated_prompt = len(body) // 4
+            args = self.server.args
+            if args.max_prompt_tokens and estimated_prompt > args.max_prompt_tokens:
+                self._send_json(
+                    413,
+                    {
+                        "error": {
+                            "message": f"sm-llm-proxy: estimated prompt {estimated_prompt} tokens exceeds cap {args.max_prompt_tokens}",
+                            "type": "invalid_request_error",
+                        }
+                    },
+                )
+                log_event(
+                    self.server.args.log,
+                    {
+                        "ts": utc_now(),
+                        "path": path,
+                        "status": 413,
+                        "blocked": "prompt_cap",
+                        "estimated_prompt_tokens": estimated_prompt,
+                        "model": request_json.get("model"),
+                        "messages": len(request_json.get("messages") or []),
+                        "duration_ms": round((time.monotonic() - started) * 1000),
+                    },
+                )
+                return
+            max_out = request_json.get("max_tokens") or request_json.get("max_completion_tokens") or 0
+            reserve = max_out if isinstance(max_out, int) and max_out > 0 else 0
+            ok, reason = self.server.budget.try_acquire(reserve)
+            if not ok:
+                self._send_json(
+                    429,
+                    {
+                        "error": {
+                            "message": f"sm-llm-proxy: {reason}; budget resets at UTC midnight",
+                            "type": "rate_limit_error",
+                        }
+                    },
+                )
+                log_event(
+                    self.server.args.log,
+                    {
+                        "ts": utc_now(),
+                        "path": path,
+                        "status": 429,
+                        "blocked": reason,
+                        "model": request_json.get("model"),
+                        "messages": len(request_json.get("messages") or []),
+                        "duration_ms": round((time.monotonic() - started) * 1000),
+                    },
+                )
+                return
+            reserved = reserve
+
         parts = urlsplit(self.server.upstream)
         conn_cls = (
             http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
@@ -187,6 +321,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     "duration_ms": round((time.monotonic() - started) * 1000),
                 },
             )
+            if budgeted:
+                self.server.budget.settle(reserved, 0)
             return
 
         self.send_response(resp.status)
@@ -245,6 +381,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
             record["reasoning_tokens"] = details.get("reasoning_tokens")
             record["cached_tokens"] = prompt_details.get("cached_tokens")
             record["total_tokens"] = usage.get("total_tokens")
+        if budgeted:
+            self.server.budget.settle(reserved, DailyBudget.billable_from_record(record))
         log_event(self.server.args.log, record)
 
     # -- routes ----------------------------------------------------------
@@ -299,6 +437,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="optional cap on max_tokens per request",
     )
     parser.add_argument(
+        "--max-prompt-tokens",
+        type=int,
+        default=int(os.environ.get("SM_PROXY_MAX_PROMPT_TOKENS", "0")),
+        help="reject requests whose estimated prompt (bytes/4) exceeds this (0 = off)",
+    )
+    parser.add_argument(
+        "--daily-token-budget",
+        type=int,
+        default=int(os.environ.get("SM_PROXY_DAILY_TOKEN_BUDGET", "50000")),
+        help="hard daily cap on uncached prompt + completion tokens (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--daily-request-limit",
+        type=int,
+        default=int(os.environ.get("SM_PROXY_DAILY_REQUEST_LIMIT", "100")),
+        help="hard daily cap on chat completion requests (0 = unlimited)",
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=int(os.environ.get("SM_PROXY_TIMEOUT", "900")),
@@ -313,12 +469,21 @@ def main(argv: list[str] | None = None) -> int:
     server = ProxyServer((args.host, args.port), ProxyHandler)
     server.upstream = args.upstream.rstrip("/")
     server.args = args
+    server.budget = DailyBudget(args.log, args.daily_token_budget, args.daily_request_limit)
     print(
         f"[sm-llm-proxy] listening on http://{args.host}:{args.port}"
         f" -> {server.upstream} (reasoning_effort={args.reasoning_effort or 'passthrough'})",
         flush=True,
     )
     print(f"[sm-llm-proxy] usage log: {args.log}", flush=True)
+    print(
+        f"[sm-llm-proxy] budget today ({server.budget.day}): "
+        f"{server.budget.billable}/{args.daily_token_budget or 'unlimited'} billable tokens, "
+        f"{server.budget.requests}/{args.daily_request_limit or 'unlimited'} requests"
+        f"{f', max_tokens={args.max_tokens}' if args.max_tokens else ''}"
+        f"{f', max_prompt_tokens={args.max_prompt_tokens}' if args.max_prompt_tokens else ''}",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

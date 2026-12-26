@@ -1,6 +1,6 @@
-.TH SM-LLM-PROXY 1 2026-11-16 "sm-llm-proxy 1.0" "User Commands"
+.TH SM-LLM-PROXY 1 2026-12-26 "sm-llm-proxy 1.1" "User Commands"
 .SH NAME
-sm-llm-proxy \- logging OpenAI-compatible proxy that pins reasoning effort
+sm-llm-proxy \- logging OpenAI-compatible proxy that pins reasoning effort and caps spend
 .SH SYNOPSIS
 .B sm-llm-proxy
 .RB [ \-h ]
@@ -17,15 +17,21 @@ sm-llm-proxy \- logging OpenAI-compatible proxy that pins reasoning effort
 .RB [ \-\-reasoning-effort-none ]
 .RB [ \-\-max-tokens
 .IR n ]
+.RB [ \-\-max-prompt-tokens
+.IR n ]
+.RB [ \-\-daily-token-budget
+.IR n ]
+.RB [ \-\-daily-request-limit
+.IR n ]
 .RB [ \-\-timeout
 .IR seconds ]
 .RB [ \-\-verbose ]
 .SH DESCRIPTION
 .B sm-llm-proxy
 is a small local reverse proxy for OpenAI-compatible chat APIs, written for the
-self-hosted supermemory server.  It forwards every request to
+self-hosted supermemory server.	 It forwards requests to
 .I upstream
-verbatim, with three exceptions:
+verbatim, with a few exceptions:
 .IP \(bu 2
 For
 .B /chat/completions
@@ -39,21 +45,36 @@ It adds
 .B stream_options.include_usage
 to streaming requests so the final SSE frame carries token counts.
 .IP \(bu 2
-It can optionally cap
+It can cap
 .B max_tokens
-to a maximum value.
+to a maximum value per request.
+.IP \(bu 2
+It rejects requests whose estimated prompt size exceeds
+.BR \-\-max-prompt-tokens .
+.IP \(bu 2
+It enforces a hard daily budget over the UTC day: chat requests beyond
+.B \-\-daily-token-budget
+billable tokens or
+.B \-\-daily-request-limit
+requests are rejected locally with HTTP 429 before reaching upstream.  Billable
+tokens are uncached prompt tokens plus completion tokens (cached prompt tokens
+are excluded).  The daily counters are rebuilt from the usage log at startup,
+so restarts do not reset the budget.
 .P
 Every response
 .B usage
 block is appended as one JSON object per line to
 .I log
 (JSONL), including prompt, completion, reasoning and cached token counts, the
-model, message count, tool count and request duration.  The log is the cost
-ledger for anything sitting behind the proxy.
+model, message count, tool count and request duration.	The log is the cost
+ledger for anything sitting behind the proxy.  Blocked requests are logged with
+a
+.B blocked
+reason instead of token counts.
 .P
 The request body is otherwise forwarded byte-for-byte, including the
 .B Authorization
-header.  Streaming responses are relayed as they arrive.
+header.	 Streaming responses are relayed as they arrive.
 .P
 A
 .B GET /healthz
@@ -69,12 +90,19 @@ upstream
 log
 .BR ~/.local/share/sm-llm-proxy/requests.jsonl ,
 reasoning effort
-.BR low .
+.BR low ,
+daily token budget
+.BR 50000 ,
+daily request limit
+.BR 100 .
 Environment variables
 .BR SM_PROXY_UPSTREAM ,
 .BR SM_PROXY_LOG ,
 .BR SM_PROXY_REASONING_EFFORT ,
-.B SM_PROXY_MAX_TOKENS
+.BR SM_PROXY_MAX_TOKENS ,
+.BR SM_PROXY_MAX_PROMPT_TOKENS ,
+.BR SM_PROXY_DAILY_TOKEN_BUDGET ,
+.BR SM_PROXY_DAILY_REQUEST_LIMIT
 and
 .B SM_PROXY_TIMEOUT
 provide the same defaults.
@@ -126,6 +154,30 @@ rewrite it to
 .IR n .
 Default is no cap.
 .TP
+.BI \-\-max-prompt-tokens " n"
+Reject a chat request with HTTP 413 if its estimated prompt size (request body
+bytes divided by four) exceeds
+.IR n .
+Default
+.B 0
+(disabled).  A service setting of 40000 blocks runaway context growth while
+still allowing normal captures.
+.TP
+.BI \-\-daily-token-budget " n"
+Hard daily cap on billable tokens (uncached prompt plus completion), counted
+from the usage log for the current UTC date (default
+.BR 50000 ).
+Use
+.B 0
+for unlimited.
+.TP
+.BI \-\-daily-request-limit " n"
+Hard daily cap on chat completion requests for the current UTC date (default
+.BR 100 ).
+Use
+.B 0
+for unlimited.
+.TP
 .BI \-\-timeout " seconds"
 Upstream socket timeout (default
 .BR 900 ).
@@ -149,6 +201,11 @@ jq -s 'map(.completion_tokens // 0) | add' \\
   ~/.local/share/sm-llm-proxy/requests.jsonl
 .EE
 .P
+Run with a tighter daily cap for testing:
+.EX
+sm-llm-proxy --daily-token-budget 10000 --daily-request-limit 20 --port 8788
+.EE
+.P
 Temporarily disable thinking for a test run:
 .EX
 sm-llm-proxy --reasoning-effort-none --port 8788
@@ -156,13 +213,15 @@ sm-llm-proxy --reasoning-effort-none --port 8788
 .SH FILES
 .TP
 .B ~/.local/share/sm-llm-proxy/requests.jsonl
-Default usage ledger (one JSON object per request).
+Default usage ledger (one JSON object per request).  It is also read at startup
+to reconstruct the current UTC day's budget usage.
 .SH NOTES
 The proxy does not terminate TLS and binds to loopback by default; expose it
 only on a trusted interface.  Responses are relayed with
 .BR "Connection: close"
 framing, so keep-alive is not reused.  Upstream failures return HTTP 502 with a
-JSON error body.
+JSON error body.  The daily budget only constrains callers that go through the
+proxy; it cannot prevent direct use of a leaked upstream API key.
 .SH SEE ALSO
 .BR curl (1),
 .BR jq (1),
