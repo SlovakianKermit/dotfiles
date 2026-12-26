@@ -97,7 +97,8 @@ class DailyBudget:
                     if "/chat/completions" in str(record.get("path", "")):
                         if "prompt_tokens" in record or "completion_tokens" in record:
                             self.billable += self.billable_from_record(record)
-                        self.requests += 1
+                        if record.get("status") == 200:
+                            self.requests += 1
         except OSError:
             pass
 
@@ -123,11 +124,13 @@ class DailyBudget:
             self.reserved += max(0, reserve_tokens)
             return True, None
 
-    def settle(self, reserved: int, billable: int) -> None:
+    def settle(self, reserved: int, billable: int, count_request: bool = True) -> None:
         with self.lock:
             self._roll()
             self.reserved = max(0, self.reserved - max(0, reserved))
             self.billable += max(0, billable)
+            if not count_request:
+                self.requests = max(0, self.requests - 1)
 
 
 def inject_options(payload: dict, args) -> dict:
@@ -322,7 +325,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 },
             )
             if budgeted:
-                self.server.budget.settle(reserved, 0)
+                self.server.budget.settle(reserved, 0, count_request=False)
             return
 
         self.send_response(resp.status)
@@ -382,7 +385,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             record["cached_tokens"] = prompt_details.get("cached_tokens")
             record["total_tokens"] = usage.get("total_tokens")
         if budgeted:
-            self.server.budget.settle(reserved, DailyBudget.billable_from_record(record))
+            self.server.budget.settle(
+                reserved,
+                DailyBudget.billable_from_record(record),
+                count_request=(resp.status == 200 and usage is not None),
+            )
         log_event(self.server.args.log, record)
 
     # -- routes ----------------------------------------------------------
