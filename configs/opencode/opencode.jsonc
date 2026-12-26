@@ -10,7 +10,12 @@
       "package": "aisdk:@ai-sdk/openai-compatible",
       "name": "DeepSeek",
       "settings": {
-        "baseURL": "https://api.deepseek.com/v1"
+        "baseURL": "https://api.deepseek.com/v1",
+        // DeepSeek's API occasionally stalls for minutes (both before the
+        // first token and mid-stream). Defaults are 10 min (header) and
+        // 15 min (chunk); fail fast so OpenCode retries automatically.
+        "headerTimeout": 60000,
+        "chunkTimeout": 60000
       },
       "models": {
         "deepseek-v4-pro": {
