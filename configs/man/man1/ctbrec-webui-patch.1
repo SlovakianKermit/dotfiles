@@ -1,4 +1,4 @@
-.TH CTBREC-WEBUI-PATCH 1 "2026-11-29" "ctbrec-webui-patch" "User Commands"
+.TH CTBREC-WEBUI-PATCH 1 "2026-12-27" "ctbrec-webui-patch" "User Commands"
 .SH NAME
 ctbrec-webui-patch \- fix and extend the ctbrec web interface
 .SH SYNOPSIS
@@ -25,36 +25,36 @@ for that patch).
 This is the same operation as clicking the portrait box in
 the Edit Model dialog, but reachable from the portrait viewer itself.
 .P
-Second, it fixes the polling regression introduced in ctbrec 26.10.25. The web
+Second, it mitigates the polling overhead of the web interface. The web
 interface has no push channel: it polls
 .B POST /rec
 with
 .B {"action": "listAll"}
-every three seconds, and each response carried roughly a megabyte. 26.10.25
-added three expensive things to that cycle:
-.IP \(bu 2
+every three seconds, and each response carries roughly a megabyte.
 .B syncModels()
-called
+calls
 .BR applyTableLayouts() ,
 which walks every row of both tables and re-appends every cell (over 700 rows
-by the time the recordings list is large).
-.IP \(bu 2
-.B updateAll()
-called
-.BR updateModelCategoryDisplay() ,
-a second request that re-rendered every model row.
-.IP \(bu 2
-The recordings table also renders a hidden mobile card for every recording.
+by the time the recordings list is large). On ctbrec 26.10.25 that poll also
+ran a second category request and a second category render every cycle, and a
+hidden recordings card was rendered for every recording, turning each poll into
+a full DOM rebuild.
 .P
-Together those turned every poll into a full DOM rebuild, which made the tab
-appear to unload and made a refresh after the tab had been idle take seconds to
-minutes on slower or loaded machines. The patch throttles the column-layout
-pass to actual row or layout changes, refreshes categories at most once a
-minute, and keeps a single self-scheduling poll timer that backs off to fifteen
-seconds while
+The patch always limits the column-layout pass to actual row or layout
+changes, backs the poll off to fifteen seconds while
 .B document.hidden
-is true and resyncs immediately on
+is true, and resyncs immediately on
 .BR visibilitychange .
+On ctbrec 26.10.25 it also throttles the category refresh to once a minute and
+uses its own
+.B window.__ctbrecUpdateTimer
+timer. On 26.12.20 and later the upstream composite poll already fetches
+categories in the same response and serialises overlapping requests, so only
+the layout throttle and hidden-tab backoff are applied; the visibility handler
+calls the upstream
+.B stopCompositePolling()
+before an immediate
+.BR updateAll() .
 .P
 ctbrec serves its web interface from resources inside the server jar. The
 service must put
@@ -162,16 +162,17 @@ only calls
 when the row counts or the saved column layout changed, instead of after every
 three-second poll.
 .IP \(bu 2
-The
+On 26.10.25 the
 .B updateModelCategoryDisplay()
 call in
 .B updateAll()
-is limited to once every sixty seconds.
+is limited to once every sixty seconds; on 26.12.20 and later categories come
+from the composite poll and this throttle is not needed.
 .IP \(bu 2
-.B updateAll()
-keeps a single timer in
-.BR window.__ctbrecUpdateTimer ,
-polls every fifteen seconds while the tab is hidden, and a
+The poll timer backs off to fifteen seconds while the tab is hidden (either
+.B updateAll()\(aqs own timer on 26.10.25 or the upstream
+.B compositePollTimer
+on 26.12.20 and later), and a
 .B visibilitychange
 handler performs an immediate
 .B updateAll()
