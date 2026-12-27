@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import os
 import re
 import shutil
@@ -116,6 +117,80 @@ def new_session() -> requests.Session:
     return s
 
 
+_argon2 = None
+
+
+def _load_argon2():
+    """Return the libargon2 argon2id_hash_raw function, or raise Failure."""
+    global _argon2
+    if _argon2 is None:
+        try:
+            lib = ctypes.CDLL("libargon2.so.1")
+        except OSError as exc:
+            raise Failure(
+                "BunnyCDN shield challenged the request and libargon2.so.1 "
+                "is missing (needed to solve the proof-of-work)"
+            ) from exc
+        fn = lib.argon2id_hash_raw
+        fn.restype = ctypes.c_int
+        fn.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        _argon2 = fn
+    return _argon2
+
+
+def solve_shield_pow(page: str, url: str) -> str:
+    """Solve the BunnyCDN Shield proof-of-work challenge in a 403 page."""
+    m = re.search(r'data-pow="([^"]+)"', page)
+    if not m:
+        raise Failure(f"shield challenge page had no data-pow for {url}")
+    pow_value = m.group(1)
+    userkey, challenge = pow_value.split("#")[:2]
+    argon2 = _load_argon2()
+    out = ctypes.create_string_buffer(32)
+    salt = userkey.encode()
+    bits = 13
+    zero_chars = bits // 8
+    mask = 0xFF >> ((zero_chars + 1) * 8 - bits)
+    nonce = 0
+    while True:
+        pwd = f"{challenge}{nonce}".encode()
+        rc = argon2(2, 512, 1, pwd, len(pwd), salt, len(salt), out, 32)
+        if rc != 0:
+            raise Failure(f"argon2id failed with code {rc} solving shield for {url}")
+        hx = out.raw.hex()
+        if hx.startswith("0" * zero_chars) and (int(hx[zero_chars], 16) & mask) == 0:
+            return f"{pow_value}#{nonce}"
+        nonce += 1
+
+
+def pass_shield(session: requests.Session, url: str, page: str, referer: str | None = None) -> None:
+    """Solve the shield PoW and let the session collect the gate cookie."""
+    response = solve_shield_pow(page, url)
+    parts = urlsplit(url)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    headers = {
+        "Content-Type": "application/json",
+        "BunnyShield-Challenge-Response": response,
+        "Referer": referer or url,
+    }
+    try:
+        r = session.post(
+            f"{origin}/.bunny-shield/verify-pow",
+            headers=headers,
+            data="{}",
+            timeout=30,
+            allow_redirects=False,
+        )
+    except requests.RequestException as exc:
+        raise Failure(f"could not submit shield solution for {url}: {exc}") from exc
+    if not 200 <= r.status_code < 300:
+        raise Failure(f"shield rejected the proof-of-work for {url}: HTTP {r.status_code}")
+
+
 def get(session: requests.Session, url: str, *, referer: str | None = None, xhr: bool = False, retries: int = 4) -> requests.Response:
     """GET with the header set this CDN expects, retrying around shield 403s."""
     headers = {}
@@ -133,6 +208,23 @@ def get(session: requests.Session, url: str, *, referer: str | None = None, xhr:
         else:
             if r.status_code == 200:
                 return r
+            if r.status_code == 403 and r.headers.get("cdn-challenge") == "true":
+                pass_shield(session, url, r.text, referer=referer)
+                try:
+                    r = session.get(url, headers=headers, timeout=30)
+                except requests.RequestException as exc:
+                    last = str(exc)
+                else:
+                    if r.status_code == 200:
+                        return r
+                    last = f"HTTP {r.status_code}"
+                    if r.status_code == 403 and r.headers.get("cdn-challenge") == "true":
+                        raise Failure(f"shield still challenging after proof-of-work for {url}")
+                    if r.status_code not in (403, 429, 500, 502, 503, 504):
+                        raise Failure(f"{last} for {url}")
+                if attempt < retries:
+                    time.sleep(min(2 ** attempt, 20))
+                continue
             last = f"HTTP {r.status_code}"
             if r.status_code not in (403, 429, 500, 502, 503, 504):
                 raise Failure(f"{last} for {url}")

@@ -1,4 +1,4 @@
-.TH CUMCAMS-DL 1 "2026-11-28" "cumcams-dl" "User Commands"
+.TH CUMCAMS-DL 1 "2026-12-27" "cumcams-dl" "User Commands"
 .SH NAME
 cumcams-dl \- download cumcams.cc videos over HLS, queueing several at once
 .SH SYNOPSIS
@@ -34,6 +34,13 @@ returns the player HTML, and that HTML contains a signed
 .I index.m3u8
 URL.
 No account, cookie file, or clearance token is required.
+.P
+The page sits behind BunnyCDN Shield, which answers plain requests with a 403
+JavaScript proof\-of\-work challenge. When that happens the tool solves the
+Argon2id challenge locally (through
+.IR libargon2.so.1 )
+and submits it to \fI/.bunny\-shield/verify\-pow\fR to obtain the gate cookie,
+then retries automatically. No browser is involved.
 .P
 Segments are fetched in chunks with
 .BR yt\-dlp (1),
