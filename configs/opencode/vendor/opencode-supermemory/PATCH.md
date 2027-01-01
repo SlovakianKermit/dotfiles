@@ -20,4 +20,8 @@ Configured via `~/.config/opencode/supermemory.jsonc`:
 "excludeModels": ["*heretic*", "*abliterated*", "*uncensored*"]
 ```
 
+Set `OPENCODE_DISABLE_SUPERMEMORY=1` to make the plugin a complete no-op (no
+tools, hooks, or network calls). Used by the `heretic` fish wrapper for the
+isolated local-model profile.
+
 Patched files: `dist/server.js` (V2 plugin entrypoint) and `dist/v2/index.js`.

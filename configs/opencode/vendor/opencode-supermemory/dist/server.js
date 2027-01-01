@@ -4299,7 +4299,13 @@ async function setupV2(ctx, options) {
 // src/server.ts
 var plugin = {
   id: "supermemory",
-  setup: (context) => setupV2(context)
+  setup: (context) => {
+    if (process.env.OPENCODE_DISABLE_SUPERMEMORY === "1") {
+      log("v2 plugin disabled by OPENCODE_DISABLE_SUPERMEMORY");
+      return () => {};
+    }
+    return setupV2(context);
+  }
 };
 var server_default = plugin;
 export {
