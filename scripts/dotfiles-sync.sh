@@ -50,9 +50,10 @@ declare -A RSYNC_EXCLUDES=(
   ["configs/discord"]="Cache/ Code*Cache/ GPUCache/ DawnGraphiteCache/ DawnWebGPUCache/ Crashpad/ logs/ Service*Worker/ Local*Storage/ IndexedDB/ blob_storage/"
   ["configs/brave"]="component_crx_cache/ Safe*/ OnDevice*/ ShaderCache/ GrShaderCache/ GraphiteDawnCache/ Default/Cache/ Default/Code*Cache/ Default/GPUCache/ Default/Service*Worker/ Default/Extensions/ Default/IndexedDB/ Default/Local*Storage/"
   # ~/.local/bin is the scripts source; large portable apps (e.g. VR CyberDeck,
-  # run from this dir) must never be swept into the repo. NB: patterns cannot
-  # contain spaces (the list is word-split), hence the glob.
-  ["scripts"]="VR*CyberDeck* *.AppImage"
+  # run from this dir) must never be swept into the repo. mo2-lint is a 66 MB
+  # compiled binary. NB: patterns cannot contain spaces (the list is
+  # word-split), hence the glob.
+  ["scripts"]="VR*CyberDeck* *.AppImage mo2-lint"
 )
 
 # Patterns excluded from every rsync: local backups and runtime caches that

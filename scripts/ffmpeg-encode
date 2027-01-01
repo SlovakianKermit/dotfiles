@@ -100,11 +100,12 @@ CODECS = {
 # as a speed control.
 PRESET_ASYNC = {"speed": 8, "balanced": 4, "quality": 2}
 
-# Broken-timeline detection (--fix-pts auto).  MPEG-TS is a fixed 188-byte
-# packet stream, so a stalled capture clock can be measured by reading a
-# couple of byte-aligned windows and comparing the PTS advance against the
-# number of frames actually present.
+# Broken-timeline detection (--fix-pts auto).  MPEG-TS uses 188-byte packets;
+# M2TS (.mts) wraps them in 4-byte TP_extra_headers (192-byte stride, sync at
+# offset 4).  The layout is detected before reading a couple of packet-aligned
+# windows and comparing PTS advance against the number of frames present.
 TS_PACKET = 188
+TS_PACKET_STRIDES = (188, 192)
 TS_SAMPLE_BYTES = 8 << 20           # bytes read per probe window
 TS_SAMPLE_POINTS = (0.25, 0.90)     # fractional offsets to sample
 # Ratio of measured PTS advance to the advance implied by the frame count.
@@ -127,6 +128,7 @@ class Job:
     error: str = ""
     progress: int = 0
     fps: float = 0.0
+    frames: int = 0
     ous: int = 0
     start: float = 0.0
     paused_accum: float = 0.0
@@ -302,22 +304,52 @@ def _ts_video_pid(path: str) -> Optional[int]:
     except Exception:
         return None
 
-def _ts_scan_window(fh, offset: int, pid: int,
+def _ts_packet_layout(fh) -> Optional[Tuple[int, int]]:
+    """Return (stride, phase) of the MPEG-TS/M2TS packet stream.
+
+    phase is the offset of the first 0x47 sync byte; packets then repeat every
+    stride bytes.  Falls back to None if no consistent layout is found.
+    """
+    fh.seek(0)
+    head = fh.read(TS_PACKET * 32)
+    best: Optional[Tuple[int, int]] = None
+    best_hits = 0
+    for stride in TS_PACKET_STRIDES:
+        for phase in range(stride):
+            hits = 0
+            pos = phase
+            while pos < len(head):
+                if head[pos] == 0x47:
+                    hits += 1
+                pos += stride
+            if hits > best_hits:
+                best_hits = hits
+                best = (stride, phase)
+    if best is None or best_hits < 3:
+        return None
+    return best
+
+
+def _ts_scan_window(fh, offset: int, pid: int, stride: int = TS_PACKET,
                     nbytes: int = TS_SAMPLE_BYTES) -> Optional[Tuple[int, float, float]]:
     """Count video PES packets and their PTS span in one packet-aligned window.
 
-    Returns (frames, first_pts, last_pts, bytes_read) with PTS in seconds, or
-    None when the window does not contain at least two timestamped video
-    packets.  bytes_read is the amount actually scanned, which is shorter than
-    the requested window near the end of the file and must be used for the
+    offset must point at a 0x47 sync byte; stride is the distance to the next
+    packet's sync byte (188 for TS, 192 for M2TS).  Returns
+    (frames, first_pts, last_pts, bytes_read) with PTS in seconds, or None
+    when the window does not contain at least two timestamped video packets.
+    bytes_read is the amount actually scanned, which is shorter than the
+    requested window near the end of the file and must be used for the
     bytes-per-frame estimate.
     """
     fh.seek(offset)
     data = fh.read(nbytes)
     frames = 0
     first = last = None
-    for i in range(len(data) // TS_PACKET):
-        p = data[i * TS_PACKET:(i + 1) * TS_PACKET]
+    for i in range(len(data) // stride):
+        p = data[i * stride:i * stride + TS_PACKET]
+        if len(p) < TS_PACKET:
+            continue
         if p[0] != 0x47 or not p[1] & 0x40:
             continue                              # no sync byte / not PES start
         if (((p[1] & 0x1F) << 8) | p[2]) != pid:
@@ -359,10 +391,18 @@ def probe_ts_timeline(path: str, fps: float) -> Tuple[bool, float]:
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as fh:
+            layout = _ts_packet_layout(fh)
+            if layout is None:
+                return False, 0.0
+            stride, phase = layout
             for frac in TS_SAMPLE_POINTS:
                 start = int(size * frac)
-                start -= start % TS_PACKET
-                window = _ts_scan_window(fh, start, pid)
+                start -= (start - phase) % stride
+                if start < phase:
+                    start = phase
+                if start >= size:
+                    continue
+                window = _ts_scan_window(fh, start, pid, stride)
                 if window is None:
                     continue
                 frames, first, last, nbytes = window
@@ -387,8 +427,10 @@ class Queue:
         self.input_dirs = list(input_dirs)
         self.output_dir = output_dir
         self.jobs: List[Job] = []
+        self.output_paths = {}
 
-    def add_file(self, path: str) -> Optional[Job]:
+    def add_file(self, path: str,
+                 output_path: Optional[str] = None) -> Optional[Job]:
         p = pathlib.Path(path)
         if not p.is_file():
             return None
@@ -401,8 +443,19 @@ class Queue:
             except ValueError:
                 continue
 
-        output_path = str(pathlib.Path(self.output_dir) / rel)
-        output_path = str(pathlib.Path(output_path).with_suffix(".mkv"))
+        if output_path is None:
+            output_path = str(pathlib.Path(self.output_dir) / rel)
+            output_path = str(pathlib.Path(output_path).with_suffix(".mkv"))
+
+        input_abs = os.path.realpath(str(p))
+        output_abs = os.path.realpath(output_path)
+        if output_abs == input_abs:
+            raise ValueError(f"output path equals input path: {output_path}")
+        if output_abs in self.output_paths:
+            raise ValueError(
+                f"output path collision: {output_path} "
+                f"(also from {self.output_paths[output_abs]})")
+        self.output_paths[output_abs] = str(p)
 
         # Duration is probed lazily in the worker: scanning a large tree must
         # not block the TUI behind one ffprobe per file.
@@ -503,7 +556,7 @@ def _rate_control_args(codec: str, preset: str, quality: int) -> List[str]:
     return args
 
 def _audio_args(copy_audio: bool, fix_pts: bool = False) -> List[str]:
-    if copy_audio:
+    if copy_audio and not fix_pts:
         return ["-c:a", "copy"]
     args = ["-c:a", "aac", "-b:a", "160k"]
     if fix_pts:
@@ -520,7 +573,9 @@ def _build_ffmpeg_cmd(job: Job, codec: str, preset: str, quality: int,
                       fps: float = 30.0,
                       pin_size: Optional[Tuple[int, int]] = None,
                       pad_to: Optional[Tuple[int, int]] = None,
-                      scale_to: Optional[Tuple[int, int]] = None) -> List[str]:
+                      scale_to: Optional[Tuple[int, int]] = None,
+                      pad_split_eye: Optional[Tuple[int, int, int]] = None
+                      ) -> List[str]:
     # sw_decode: software decode + hwupload for streams the VAAPI decoder
     # can't initialise on (e.g. malformed 4K SPS); the GPU still encodes.
     # fix_pts: rebuild the timeline from frame index / sample count for
@@ -529,6 +584,8 @@ def _build_ffmpeg_cmd(job: Job, codec: str, preset: str, quality: int,
     # reconfigured mid-run, and a source that changes resolution makes it
     # fault the chip; a constant scale keeps the graph (and encoder) static.
     # pad_to: pad to this size before upload (--vr-square).
+    # pad_split_eye: (eye_w, eye_h, side) when each eye needs horizontal
+    # padding individually (side-by-side eyes taller than wide).
     cmd = [
         "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
         "-progress", "pipe:1", "-nostats",
@@ -555,7 +612,19 @@ def _build_ffmpeg_cmd(job: Job, codec: str, preset: str, quality: int,
         # axis.  VAAPI has no pad filter, so this always runs on system
         # memory and the graph ends with format=nv12,hwupload below.
         pw, ph = pad_to
-        vf.append(f"pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=black")
+        if pad_split_eye:
+            ew, eh, side = pad_split_eye
+            xoff = (side - ew) // 2
+            yoff = (ph - eh) // 2
+            vf.append(
+                "split=2[l][r];"
+                f"[l]crop={ew}:{eh}:0:0,"
+                f"pad={side}:{ph}:{xoff}:{yoff}:color=black[lp];"
+                f"[r]crop={ew}:{eh}:{ew}:0,"
+                f"pad={side}:{ph}:{xoff}:{yoff}:color=black[rp];"
+                "[lp][rp]hstack=inputs=2")
+        else:
+            vf.append(f"pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=black")
     if sw_decode:
         pix_fmt = get_pix_fmt(job.input_path)
         if is_rgb_pix_fmt(pix_fmt):
@@ -636,11 +705,15 @@ def _run_ffmpeg(cmd: List[str], job: Job, state: SharedState) -> Tuple[int, str]
 
     with state.lock:
         state.ffmpeg_pids.add(proc.pid)
-
-    # Quit/cancel may have landed while the process was starting: kill it
-    # before it can produce output.
-    with state.lock:
+        # Quit/cancel may have landed while the process was starting: kill it
+        # before it can produce output.  A pause may also have landed after
+        # the pre-spawn check: stop the new process ourselves.
         cancelled = state.quit or job.cancel
+        if not cancelled and state.status == "paused":
+            try:
+                os.kill(proc.pid, signal.SIGSTOP)
+            except OSError:
+                pass
     if cancelled:
         _kill_process(proc.pid, signal.SIGKILL)
         proc.wait()
@@ -650,11 +723,13 @@ def _run_ffmpeg(cmd: List[str], job: Job, state: SharedState) -> Tuple[int, str]
         return -1, ""
 
     with state.lock:
-        state.status = "encoding"
         job.status = "encoding"
         job.progress = 0
         job.fps = 0.0
+        job.frames = 0
         job.ous = 0
+        if state.status != "paused":
+            state.status = "encoding"
 
     stderr_lines: List[str] = []
     def _drain_stderr():
@@ -686,6 +761,12 @@ def _run_ffmpeg(cmd: List[str], job: Job, state: SharedState) -> Tuple[int, str]
                         job.fps = float(value)
                 except ValueError:
                     pass
+            elif key == "frame":
+                try:
+                    with state.lock:
+                        job.frames = int(value)
+                except ValueError:
+                    pass
             elif key == "progress":
                 if duration > 0:
                     pct = min(100, max(0,
@@ -710,7 +791,9 @@ def ffmpeg_worker(job: Job, state: SharedState, codec: str, preset: str,
     sw_decode = False
     pin_size: Optional[Tuple[int, int]] = None
     pad_to: Optional[Tuple[int, int]] = None
+    pad_split_eye: Optional[Tuple[int, int, int]] = None
     scale_to: Optional[Tuple[int, int]] = None
+    dims_error = ""
     # ADTS AAC in MPEG-TS captures is routinely damaged: packet loss during
     # recording leaves truncated frames and corrupt ADTS headers.  Copying it
     # into Matroska runs the implicit aac_adtstoasc bitstream filter, which
@@ -738,6 +821,8 @@ def ffmpeg_worker(job: Job, state: SharedState, codec: str, preset: str,
                 tw -= tw % 2
                 if tw >= 2:
                     scale_to = (tw, th)
+        else:
+            dims_error = "could not probe input dimensions for --max-height"
 
     # --vr-square: fisheye players map the 180/190 degree circle onto a square
     # per-eye frame.  A capture whose eye is not square (e.g. 3840x1440 -> 2x
@@ -749,13 +834,22 @@ def ffmpeg_worker(job: Job, state: SharedState, codec: str, preset: str,
         dims = get_dimensions(job.input_path)
         if dims:
             w, h = dims
-            eye_w = w // 2
-            if eye_w > h:                       # eye wider than tall: crop
-                pad_to = (w, eye_w + eye_w % 2)
-            elif eye_w < h:                     # eye taller than wide: crop
-                pad_to = ((2 * h) + h % 2, h)
-            if pad_to:
-                sw_decode = True
+            if w % 2:
+                dims_error = "source width must be even for --vr-square"
+            else:
+                eye_w = w // 2
+                side = max(eye_w, h)
+                side_even = side + side % 2
+                if not (eye_w == h and h % 2 == 0):
+                    if eye_w >= h and eye_w % 2 == 0:
+                        # Each eye already has even width: pad vertically only.
+                        pad_to = (w, side_even)
+                    else:
+                        pad_to = (2 * side_even, side_even)
+                        pad_split_eye = (eye_w, h, side_even)
+                    sw_decode = True
+        else:
+            dims_error = "could not probe input dimensions for --vr-square"
 
     # A stalled capture clock makes the container duration a lie: the encode
     # would pin at 100% and cram the remaining picture into the last seconds.
@@ -778,10 +872,12 @@ def ffmpeg_worker(job: Job, state: SharedState, codec: str, preset: str,
         return _run_ffmpeg(
             _build_ffmpeg_cmd(job, codec, preset, quality, device,
                               copy_audio, sw_decode, fix_pts, fps, pin_size,
-                              pad_to, scale_to),
+                              pad_to, scale_to, pad_split_eye),
             job, state)
 
     try:
+        if dims_error:
+            raise RuntimeError(dims_error)
         returncode, stderr_text = attempt()
 
         # VAAPI decode failed (e.g. malformed 4K H.264 SPS the hw decoder
@@ -887,6 +983,8 @@ class TUI:
         self._prev_ous = 0
         self._prev_active = 0.0
         self._smooth_speed = 0.0
+        self._prev_frames = 0
+        self._smooth_fps = 0.0
         self._cur_path = None
 
         self.add_mode = False
@@ -1057,7 +1155,7 @@ class TUI:
             if self.state.status != "encoding":
                 return
             for pid in self.state.ffmpeg_pids:
-                os.kill(pid, signal.SIGSTOP)
+                _kill_process(pid, signal.SIGSTOP)
             self.state.status = "paused"
             self.pause_start = time.time()
 
@@ -1072,7 +1170,7 @@ class TUI:
                 if job.status == "encoding":
                     job.paused_accum += elapsed
             for pid in self.state.ffmpeg_pids:
-                os.kill(pid, signal.SIGCONT)
+                _kill_process(pid, signal.SIGCONT)
             self.state.status = "encoding"
 
     def _toggle_pause(self):
@@ -1124,13 +1222,17 @@ class TUI:
         elif key in (curses.KEY_ENTER, 10, 13):
             path = self.add_input.strip()
             if path:
-                job = self.queue.add_file(path)
-                if job is None:
-                    self.add_input = f"[invalid: {path}]"
+                try:
+                    job = self.queue.add_file(path)
+                except ValueError as exc:
+                    self.add_input = f"[invalid: {exc}]"
                 else:
-                    self.add_mode = False
-                    curses.curs_set(0)
-                    self._maybe_start_job()
+                    if job is None:
+                        self.add_input = f"[invalid: {path}]"
+                    else:
+                        self.add_mode = False
+                        curses.curs_set(0)
+                        self._maybe_start_job()
             else:
                 self.add_mode = False
                 curses.curs_set(0)
@@ -1173,7 +1275,10 @@ class TUI:
         added = 0
         for f in files:
             if f not in existing:
-                job = self.queue.add_file(f)
+                try:
+                    job = self.queue.add_file(f)
+                except ValueError:
+                    continue
                 if job:
                     added += 1
         return added
@@ -1199,7 +1304,7 @@ class TUI:
             self.add_input, self.add_cursor,
             tuple((j.status, j.output_size) for j in jobs),
             (cur.input_path, cur.progress, cur.ous, int(cur.fps),
-             cur.pts_fixed) if cur else None,
+             cur.frames, cur.pts_fixed) if cur else None,
         )
 
     def _render(self):
@@ -1297,18 +1402,41 @@ class TUI:
         now = time.time()
         if current:
             pct = current.progress
-            fps = current.fps
             ous = current.ous
             active_elapsed = max(0, now - current.start - current.paused_accum)
             if status == "paused" and self.pause_start > 0:
                 active_elapsed -= (now - self.pause_start)
-
-            # Reset speed sampling when the displayed job changes.
+            # Reset sampling when the displayed job changes or a retry
+            # restarts progress/frame counters.
             if current.input_path != self._cur_path:
                 self._cur_path = current.input_path
                 self._prev_ous = 0
                 self._prev_active = 0.0
                 self._smooth_speed = 0.0
+                self._prev_frames = 0
+                self._smooth_fps = 0.0
+            elif current.frames < self._prev_frames or ous < self._prev_ous:
+                self._prev_ous = 0
+                self._prev_active = 0.0
+                self._smooth_speed = 0.0
+                self._prev_frames = 0
+                self._smooth_fps = 0.0
+
+            # ffmpeg's own fps counts SIGSTOP pause time in its denominator;
+            # measure frame deltas over active (unpaused) elapsed time instead.
+            if current.frames > self._prev_frames and self._prev_frames > 0:
+                delta_frames = current.frames - self._prev_frames
+                delta_active = active_elapsed - self._prev_active
+                if delta_active > 0.1 and delta_frames > 0:
+                    inst = delta_frames / delta_active
+                    alpha = 0.3
+                    if self._smooth_fps <= 0:
+                        self._smooth_fps = inst
+                    else:
+                        self._smooth_fps = alpha * inst + (1 - alpha) * self._smooth_fps
+            if current.frames != self._prev_frames:
+                self._prev_frames = current.frames
+            fps = self._smooth_fps if self._smooth_fps > 0 else current.fps
 
             # Compute instantaneous encoding speed from deltas between progress
             # updates, smoothed with exponential moving average.  Using ous
@@ -1648,12 +1776,21 @@ def main():
 
     # ── Single-file mode / batch queue ──────────────────────────────
     if args.input:
-        job = queue.add_file(args.input)
+        out = None
+        if args.output:
+            out = str(pathlib.Path(args.output).with_suffix(".mkv"))
+            if os.path.realpath(out) == os.path.realpath(args.input):
+                print(f"Error: output path equals input path: {out}",
+                      file=sys.stderr)
+                sys.exit(1)
+        try:
+            job = queue.add_file(args.input, output_path=out)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
         if job is None:
             print(f"Error: file not found — {args.input}", file=sys.stderr)
             sys.exit(1)
-        if args.output:
-            job.output_path = str(pathlib.Path(args.output).with_suffix(".mkv"))
     else:
         files = collect_all(args.i)
         if not files:
@@ -1661,7 +1798,11 @@ def main():
             print(f"Searched extensions: {', '.join(EXTENSIONS)}", file=sys.stderr)
             print("Launching with empty queue — press 'a' to add files.", file=sys.stderr)
         for f in files:
-            queue.add_file(f)
+            try:
+                queue.add_file(f)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
 
     # ── Dry run ─────────────────────────────────────────────────────
     if args.dry_run:

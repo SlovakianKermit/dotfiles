@@ -115,6 +115,11 @@ to disable the sweep.
 Output basename, without extension. Only valid with a single URL; with several
 names are derived from each stream path, e.g.\&
 .IR nana_stolass_2026-09-29_13-16 .
+Characters outside
+.IR A\-Za\-z0\-9._\- ,
+are replaced with
+.BR \- ,
+and names that sanitize to nothing are rejected.
 .TP
 .BI \-j " N"
 Concurrent fragments per video, passed to
@@ -146,6 +151,12 @@ Download only the first
 segments of each video. Default
 .B 0
 means the whole stream. Useful for a smoke test.
+When non-zero, the output file is named
+.IR NAME .preview.mkv
+instead of
+.IR NAME .mkv ,
+so a partial smoke test is never mistaken for a finished download on a later
+run.
 .TP
 .BI \-\-attempts " N"
 Attempts per chunk before giving up. Default:
@@ -243,6 +254,13 @@ and so on, inside
 .IR \fISTAGING\fR/cumcams\-dl\- ID .
 A chunk that is already complete is skipped, so re-running the same command
 continues where the previous run stopped, for every video in the queue.
+The work directory records its chunk layout; re-running with a different
+.B \-\-chunk\-size
+or
+.B \-\-max\-segments
+fails instead of mixing incompatible chunks. Re-run with the original flags or
+.B \-\-clean
+to discard the work directory first.
 Work directories are removed once the remux succeeds unless
 .B \-\-keep\-chunks
 or

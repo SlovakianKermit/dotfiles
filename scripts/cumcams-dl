@@ -148,7 +148,10 @@ def solve_shield_pow(page: str, url: str) -> str:
     if not m:
         raise Failure(f"shield challenge page had no data-pow for {url}")
     pow_value = m.group(1)
-    userkey, challenge = pow_value.split("#")[:2]
+    pow_parts = pow_value.split("#")
+    if len(pow_parts) < 2:
+        raise Failure(f"shield challenge had malformed data-pow for {url}")
+    userkey, challenge = pow_parts[0], pow_parts[1]
     argon2 = _load_argon2()
     out = ctypes.create_string_buffer(32)
     salt = userkey.encode()
@@ -463,7 +466,9 @@ def gc_stale(root: Path, days: float | None) -> None:
 
 def concat_chunks(chunks: list[Path], tmpdir: Path, dest: Path) -> None:
     listing = tmpdir / "concat.txt"
-    listing.write_text("".join(f"file '{c.as_posix()}'\n" for c in chunks))
+    listing.write_text("".join(
+        "file '" + c.as_posix().replace("'", "'\\''") + "'\n" for c in chunks
+    ))
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "concat", "-safe", "0", "-i", str(listing),
@@ -490,11 +495,16 @@ def process_video(page_url: str, args: argparse.Namespace) -> Path | None:
         say(f"title: {title}")
         say(f"stream: {m3u8.split('?')[0]}")
 
-    name = args.name or build_name(m3u8, title)
+    if args.name:
+        name = re.sub(r"[^A-Za-z0-9._-]+", "-", args.name).strip("-.")
+        if not name:
+            raise Failure("invalid --name: nothing left after sanitizing")
+    else:
+        name = build_name(m3u8, title)
     tag = f"[{name}]"
 
     outdir = args.outdir.expanduser()
-    dest = outdir / f"{name}.mkv"
+    dest = outdir / f"{name + '.preview' if args.max_segments else name}.mkv"
     if not args.no_mux and not args.overwrite and chunk_complete(dest):
         say(f"already present, skipping: {dest}")
         return dest
@@ -515,6 +525,8 @@ def process_video(page_url: str, args: argparse.Namespace) -> Path | None:
         say("edge nodes: " + ", ".join(hosts))
 
     work = staging_root(args) / f"cumcams-dl-{vid}"
+    if args.overwrite:
+        shutil.rmtree(work, ignore_errors=True)
     try:
         work.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -523,6 +535,23 @@ def process_video(page_url: str, args: argparse.Namespace) -> Path | None:
     outdir.mkdir(parents=True, exist_ok=True)
 
     size = max(1, args.chunk_size)
+    layout = work / ".layout"
+    want_layout = f"{size} {len(segs)}\n"
+    try:
+        have_layout = layout.read_text()
+    except FileNotFoundError:
+        try:
+            layout.write_text(want_layout)
+        except OSError as exc:
+            raise Failure(f"cannot write layout marker in {work}: {exc.strerror or exc}") from exc
+    except OSError as exc:
+        raise Failure(f"cannot read layout marker in {work}: {exc.strerror or exc}") from exc
+    else:
+        if have_layout != want_layout:
+            raise Failure(
+                f"work dir {work} has chunk layout {have_layout.strip()!r}, "
+                f"current flags need {want_layout.strip()!r}; re-run with the "
+                f"original flags or use --clean")
     chunks = [segs[i:i + size] for i in range(0, len(segs), size)]
     say(f"{len(chunks)} chunk{'s' if len(chunks) != 1 else ''} of up to {size} segments")
 
@@ -548,9 +577,12 @@ def process_video(page_url: str, args: argparse.Namespace) -> Path | None:
                           f"chunk {idx + 1}/{len(chunks)}")
                 with lock:
                     results[idx] = dest
-            except Failure as exc:
+            except Exception as exc:
+                msg = str(exc) or type(exc).__name__
+                if not isinstance(exc, Failure):
+                    msg = f"{type(exc).__name__}: {msg}"
                 with lock:
-                    errors.append(str(exc))
+                    errors.append(msg)
 
     groups = {h: list(range(len(chunks)))[i::len(hosts)] for i, h in enumerate(hosts)}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
@@ -700,7 +732,7 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"job {i}/{len(urls)}: {url}")
                 try:
                     dest = process_video(url, args)
-                except Failure as exc:
+                except Exception as exc:
                     record(url, exc, None)
                 else:
                     record(url, None, dest)
@@ -711,7 +743,7 @@ def main(argv: list[str] | None = None) -> int:
                     url = futures[fut]
                     try:
                         dest = fut.result()
-                    except Failure as exc:
+                    except Exception as exc:
                         record(url, exc, None)
                     else:
                         record(url, None, dest)

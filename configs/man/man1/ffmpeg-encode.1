@@ -98,7 +98,9 @@ option pads each eye's short axis with black to restore the square layout
 (3840\(mu1440 becomes 3840\(mu1920) without touching a single picture pixel.
 It implies
 .BR \-\-vr ,
-and the output resolution check accepts exactly that padded size.
+and the output resolution check accepts exactly that padded size. An odd
+source width cannot be split into two equal eyes and makes the job fail
+rather than crop a column.
 .P
 The TUI shows a running percentage, frames per second, a smoothed encoding
 speed multiplier and an estimated time remaining for the current file, the
@@ -530,7 +532,9 @@ in the summary.
 .B 1
 Invalid usage detected after parsing:
 .B \-\-jobs
-less than 1, a single input file that does not exist, or VAAPI not available.
+less than 1, a single input file that does not exist, VAAPI not available,
+or an output path that equals an input path or collides with another queued
+job's output.
 .TP
 .B 2
 Command-line parsing error (unknown option, bad choice for
