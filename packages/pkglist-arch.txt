@@ -154,6 +154,8 @@ ntfsprogs
 nvme-cli
 nvtop
 obsidian
+ollama-rocm
+ollama-vulkan
 opencode
 openssh
 os-prober

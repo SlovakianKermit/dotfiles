@@ -38,6 +38,26 @@
           }
         }
       }
+    },
+    "local": {
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "name": "Local (Ollama)",
+      "settings": {
+        "baseURL": "http://127.0.0.1:11434/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
+      },
+      "models": {
+        "glm-4.7-flash-heretic": {
+          "modelID": "hf.co/mradermacher/GLM-4.7-Flash-heretic-i1-GGUF:IQ3_M",
+          "name": "GLM 4.7 Flash Heretic (local, 32K)",
+          "limit": { "context": 32768, "output": 8192 },
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true, "toggle": true }
+          }
+        }
+      }
     }
   },
   "agents": {
