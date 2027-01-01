@@ -56,6 +56,15 @@
             "tools": true,
             "reasoning": { "supported": true, "toggle": true }
           }
+        },
+        "qwen3.8-27b-heretic": {
+          "modelID": "hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:RVN-Q3_K_M.gguf",
+          "name": "Qwen3.8 27B Heretic (local, 32K)",
+          "limit": { "context": 32768, "output": 8192 },
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true, "toggle": true }
+          }
         }
       }
     }
