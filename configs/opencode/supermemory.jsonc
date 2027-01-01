@@ -9,5 +9,7 @@
   "autoRecallEveryPrompt": true,
   "captureEveryNTurns": 5,
   "compactionThreshold": 0.8,
-  "projectContainerTag": "sm_project_default"
+  "projectContainerTag": "sm_project_default",
+  "excludeProviders": ["local"],
+  "excludeModels": ["*heretic*", "*abliterated*", "*uncensored*"]
 }

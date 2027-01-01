@@ -3,7 +3,7 @@
   "model": "deepseek/deepseek-flash",
   "plugins": [
     "/home/killian/.config/opencode/vendor/opencode-dcp",
-    "opencode-supermemory@2.0.15"
+    "/home/killian/.config/opencode/vendor/opencode-supermemory"
   ],
   "providers": {
     "deepseek": {
