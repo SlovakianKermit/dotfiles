@@ -11,11 +11,14 @@
       "name": "DeepSeek",
       "settings": {
         "baseURL": "https://api.deepseek.com/v1",
-        // DeepSeek's API occasionally stalls for minutes (both before the
-        // first token and mid-stream). Defaults are 10 min (header) and
-        // 15 min (chunk); fail fast so OpenCode retries automatically.
+        // DeepSeek's API occasionally stalls mid-stream during reasoning
+        // (no chunks, no finish_reason, connection stays open). Defaults are
+        // 10 min (header) and 15 min (chunk). A short chunk timeout makes
+        // OpenCode retry on a fresh connection quickly (4 attempts total,
+        // exponential backoff). 5s is aggressive; raise to 10-15s if long
+        // cold-prefill gaps trigger false retries.
         "headerTimeout": 60000,
-        "chunkTimeout": 60000
+        "chunkTimeout": 5000
       },
       "models": {
         "deepseek-v4-pro": {
