@@ -20,7 +20,7 @@
           "name": "Ajax 9B Q4 (llama.cpp, 64K)",
           "limit": { "context": 65536, "output": 8192 },
           "capabilities": {
-            "tools": false
+            "tools": true
           }
         }
       }
@@ -31,7 +31,14 @@
       "mode": "primary",
       "system": ".",
       "permissions": [
-        { "action": "*", "resource": "*", "effect": "deny" }
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "webfetch", "resource": "*", "effect": "allow" },
+        { "action": "searxng", "resource": "*", "effect": "allow" }
       ]
     },
     "title": { "disabled": true },
