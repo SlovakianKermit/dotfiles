@@ -115,7 +115,7 @@ function heretic-Ajax --description "OpenCode with local Ajax 9B Q4 via llama-se
         --jinja \
         --no-mmproj \
         -ngl 99 \
-        -c 65536 \
+        -c 131072 \
         --temp 1.0 \
         --spec-type draft-mtp \
         --spec-draft-n-max 3 \
