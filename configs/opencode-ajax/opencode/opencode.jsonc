@@ -1,0 +1,41 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "ajax/ajax-9b-q4",
+  "default_agent": "ajax",
+  "plugins": [],
+  "instructions": [],
+  "compaction": { "auto": false },
+  "providers": {
+    "ajax": {
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "name": "Ajax (llama.cpp)",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "headerTimeout": 120000,
+        "chunkTimeout": 120000
+      },
+      "models": {
+        "ajax-9b-q4": {
+          "modelID": "ajax-9b-q4",
+          "name": "Ajax 9B Q4 (llama.cpp, 64K)",
+          "limit": { "context": 65536, "output": 8192 },
+          "capabilities": {
+            "tools": false
+          }
+        }
+      }
+    }
+  },
+  "agents": {
+    "ajax": {
+      "mode": "primary",
+      "system": ".",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" }
+      ]
+    },
+    "title": { "disabled": true },
+    "summary": { "disabled": true },
+    "compaction": { "disabled": true }
+  }
+}

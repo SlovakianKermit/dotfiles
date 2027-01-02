@@ -130,6 +130,7 @@ COPIES=(
   "${HOME}/.local/share/man:configs/man"
   "${HOME}/.local/share/ctbrec:configs/ctbrec"
   "${HOME}/.config/opencode:configs/opencode"
+  "${HOME}/.config/opencode-ajax:configs/opencode-ajax"
 )
 
 ELECTRON_COPIES=(
